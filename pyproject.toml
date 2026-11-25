@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gradmesh"
+version = "0.1.0"
+description = "Deterministic single-host data-parallel training and elastic recovery"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+gradmesh = "gradmesh.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
