@@ -7,7 +7,7 @@ from typing import Any
 
 from ..checkpoint import Snapshot, SnapshotStore
 from ..codec import integer, name
-from ..data import Dataset, SampleTicket, ShardLedger, Window
+from ..data import Dataset, DatasetHistory, SampleTicket, ShardLedger, Window
 from ..errors import Corrupt, Invalid
 from ..trainer.layout import ParameterLayout
 from .precision import decimal_terms
@@ -90,9 +90,14 @@ class GradientExplanation:
 
 
 class GradientExplainer:
-    def __init__(self, dataset: Dataset, store: SnapshotStore):
-        self.dataset = dataset
+    def __init__(self, source: Dataset | DatasetHistory, store: SnapshotStore):
+        self.source = source
         self.store = store
+
+    def _dataset_at(self, window: Window) -> Dataset:
+        if isinstance(self.source, DatasetHistory):
+            return self.source.at_cursor(window.start)
+        return self.source
 
     def _parent_and_window(self, chosen: Snapshot) -> tuple[Snapshot, Window]:
         link = chosen.manifest.parent
@@ -104,8 +109,7 @@ class GradientExplainer:
             raise Corrupt("unable to load the explanation's input state")
         chosen.validate_parent(parent)
         state = parent.state
-        state.plan.check_dataset(self.dataset)
-        window = reference_window(self.dataset, state.plan, state.cursor)
+        window = reference_window(self.source, state.plan, state.cursor)
         if (
             window is None or window.end != receipt.end or window.sample_count != receipt.count
             or _stable_coverage(window) != receipt.coverage_sha256
@@ -115,23 +119,25 @@ class GradientExplainer:
 
     def _terms(self, parent: Snapshot, window: Window, coordinate: Coordinate, ranks: int) -> tuple[SampleTerm, ...]:
         plan = parent.state.plan
-        sharder = ShardLedger(self.dataset)
+        dataset = self._dataset_at(window)
+        sharder = ShardLedger()
         output: list[SampleTerm] = []
         for index, batch in enumerate(window.microbatches):
-            for partition in sharder.assign(batch, ranks):
+            for partition in sharder.assign(batch, ranks, dataset):
                 for ticket in partition.tickets:
-                    row = self.dataset.records[ticket.sample_id]
+                    row = dataset.records[ticket.sample_id]
                     gradient, loss = sample_gradient(plan.model, parent.state.parameters, row)
                     output.append(SampleTerm(ticket, index, partition.rank, row.weight, gradient[coordinate.flat], loss))
         return tuple(output)
 
     def _decimal(self, parent: Snapshot, window: Window, coordinate: Coordinate, precision: int) -> str:
         integer(precision, "decimal precision", 24, 200)
+        dataset = self._dataset_at(window)
         with localcontext() as context:
             context.prec = precision
             parameters = tuple(Decimal.from_float(float(value)) for value in parent.state.parameters)
             numerator = sum((
-                decimal_terms(parent.state.plan.model, parameters, self.dataset.records[ticket.sample_id])[0][coordinate.flat]
+                decimal_terms(parent.state.plan.model, parameters, dataset.records[ticket.sample_id])[0][coordinate.flat]
                 for ticket in window.tickets
             ), Decimal(0))
             return str(numerator)

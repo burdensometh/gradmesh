@@ -52,7 +52,7 @@ class WorkerState:
         value = fields(frame.body, ("member", "claim", "training_state"), "install state")
         self._member(value["member"])
         state = TrainingState.from_v1(value["training_state"])
-        state.plan.check_dataset(self.dataset)
+        state.plan.check_width(self.dataset)
         claim = StateClaim.from_json(value["claim"])
         if (
             claim.run != state.run_id or claim.state != state.fingerprint

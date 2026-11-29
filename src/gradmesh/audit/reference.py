@@ -7,7 +7,7 @@ from math import fsum, isfinite, tanh
 from typing import Any
 
 from ..checkpoint import Snapshot, SnapshotRef, SnapshotStore
-from ..data import Cursor, Dataset, Sample, SampleTicket, Window
+from ..data import Cursor, Dataset, DatasetHistory, Sample, SampleTicket, Window
 from ..errors import Corrupt, Invalid
 from ..trainer.model import ModelSpec
 from ..trainer.state import TrainingPlan, TrainingState
@@ -26,7 +26,8 @@ def _stable_coverage(window: Window) -> str:
     return sha256(json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
-def reference_window(dataset: Dataset, plan: TrainingPlan, cursor: Cursor) -> Window | None:
+def reference_window(source: Dataset | DatasetHistory, plan: TrainingPlan, cursor: Cursor) -> Window | None:
+    dataset = source.at_cursor(cursor) if isinstance(source, DatasetHistory) else source
     if cursor.epoch == plan.epochs and cursor.ordinal == 0:
         return None
     if cursor.epoch >= plan.epochs or cursor.ordinal >= dataset.identity.count:
@@ -34,7 +35,7 @@ def reference_window(dataset: Dataset, plan: TrainingPlan, cursor: Cursor) -> Wi
     ids = sorted(dataset.records, key=lambda label: _order_key(plan.seed, cursor.epoch, label))
     end = min(len(ids), cursor.ordinal + plan.window_size)
     parts = tuple(
-        tuple(SampleTicket(plan.dataset, cursor.epoch, index, ids[index])
+        tuple(SampleTicket(dataset.identity.fingerprint, cursor.epoch, index, ids[index])
               for index in range(first, min(first + plan.microbatch_size, end)))
         for first in range(cursor.ordinal, end, plan.microbatch_size)
     )
@@ -118,7 +119,8 @@ class Expected:
     coverage: str
 
 
-def reference_update(dataset: Dataset, state: TrainingState, window: Window) -> Expected:
+def reference_update(source: Dataset | DatasetHistory, state: TrainingState, window: Window) -> Expected:
+    dataset = source.at_cursor(window.start) if isinstance(source, DatasetHistory) else source
     rows = [dataset.records[ticket.sample_id] for ticket in window.tickets]
     weight = fsum(sample.weight for sample in rows)
     active = sum(sample.weight > 0 for sample in rows)
@@ -169,12 +171,21 @@ class Difference:
 
 
 class ReferenceRunner:
-    def __init__(self, dataset: Dataset, *, atol: float = 1e-10, rtol: float = 1e-9):
+    def __init__(
+        self, source: Dataset | DatasetHistory, *, atol: float = 1e-10, rtol: float = 1e-9,
+    ):
         if not all(isfinite(value) and value >= 0 for value in (atol, rtol)):
             raise Invalid("reference tolerances must be finite and nonnegative")
-        self.dataset = dataset
+        self.source = source
         self.atol = atol
         self.rtol = rtol
+
+    @property
+    def dataset(self) -> Dataset:
+        return self.source.base if isinstance(self.source, DatasetHistory) else self.source
+
+    def _dataset_for(self, cursor: Cursor) -> Dataset:
+        return self.source.at_cursor(cursor) if isinstance(self.source, DatasetHistory) else self.source
 
     def _approx(self, actual: float | None, expected: float | None) -> bool:
         if actual is None or expected is None:
@@ -182,7 +193,7 @@ class ReferenceRunner:
         return abs(actual - expected) <= self.atol + self.rtol * abs(expected)
 
     def _update(self, state: TrainingState, window: Window) -> Expected:
-        return reference_update(self.dataset, state, window)
+        return reference_update(self.source, state, window)
 
     def compare(self, store: SnapshotStore, *, head: SnapshotRef | None = None) -> Difference | None:
         target = store.head() if head is None else head
@@ -197,13 +208,21 @@ class ReferenceRunner:
         if previous is None:
             raise Corrupt("genesis disappeared")
         state = previous.state
-        state.plan.check_dataset(self.dataset)
+        self._dataset_for(state.cursor).identity  # validate the base revision is present
         for mark in reversed(chain[:-1]):
             current = store.open(mark)
             if current is None:
                 raise Corrupt("intermediate snapshot disappeared")
             current.validate_parent(previous)
-            window = reference_window(self.dataset, state.plan, state.cursor)
+            if current.receipt is None:
+                # A data-lineage boundary changes only the plan's dataset identity.
+                if current.state.cursor != state.cursor or current.state.step != state.step:
+                    return Difference(mark.generation, current.state.step, "window", None, None,
+                                      state.cursor.to_json(), current.state.cursor.to_json())
+                state = current.state
+                previous = current
+                continue
+            window = reference_window(self.source, state.plan, state.cursor)
             if window is None:
                 return Difference(mark.generation, current.state.step, "window", None, None, None, current.state.cursor.to_json())
             expected = self._update(state, window)
@@ -226,25 +245,30 @@ class ReferenceRunner:
             "active_samples": (receipt.active, expected.active),
             "coverage": (receipt.coverage_sha256, expected.coverage),
         }
-        for field, (observed, target) in exact.items():
-            if observed != target:
-                return Difference(current.ref.generation, actual.step, field, None, None, target, observed)
+        for field, (observed, target_value) in exact.items():
+            if observed != target_value:
+                return Difference(current.ref.generation, actual.step, field, None, None, target_value, observed)
+        if receipt.dataset is not None:
+            wanted = self._dataset_for(receipt.start).identity.fingerprint
+            if receipt.dataset != wanted:
+                return Difference(current.ref.generation, actual.step, "dataset", None, None,
+                                  wanted, receipt.dataset)
         scalars = {
             "weight_seen": (actual.weight_seen, expected.state.weight_seen),
             "weight": (receipt.weight, expected.weight),
             "loss_before_update": (receipt.loss, expected.loss),
         }
-        for field, (observed, target) in scalars.items():
-            if not self._approx(observed, target):
-                return Difference(current.ref.generation, actual.step, field, None, None, target, observed)
+        for field, (observed, target_value) in scalars.items():
+            if not self._approx(observed, target_value):
+                return Difference(current.ref.generation, actual.step, field, None, None, target_value, observed)
         vectors = {
             "parameters": (actual.parameters, expected.state.parameters),
             "velocity": (actual.velocity, expected.state.velocity),
             "gradient": (receipt.gradient, expected.gradient),
         }
         layout = actual.plan.model.layout
-        for field, (observed, target) in vectors.items():
-            for index, (left, right) in enumerate(zip(observed, target, strict=True)):
+        for field, (observed, target_value) in vectors.items():
+            for index, (left, right) in enumerate(zip(observed, target_value, strict=True)):
                 if not self._approx(left, right):
                     tensor, location = layout.coordinate(index)
                     return Difference(current.ref.generation, actual.step, field, tensor, location, right, left)

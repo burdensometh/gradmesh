@@ -6,7 +6,7 @@ from typing import Any
 
 from ..checkpoint import SnapshotStore
 from ..codec import integer
-from ..data import Cursor, Dataset
+from ..data import Cursor, Dataset, DatasetHistory
 from ..errors import Corrupt, Invalid
 from .reference import _stable_coverage, reference_window
 
@@ -43,9 +43,12 @@ class CoverageIssue:
 
 
 class CoverageAudit:
-    def __init__(self, dataset: Dataset, store: SnapshotStore):
-        self.dataset = dataset
+    def __init__(self, source: Dataset | DatasetHistory, store: SnapshotStore):
+        self.source = source
         self.store = store
+
+    def _dataset_at(self, cursor: Cursor) -> Dataset:
+        return self.source.at_cursor(cursor) if isinstance(self.source, DatasetHistory) else self.source
 
     def check(self, *, through: int | None = None, detail_limit: int = 32) -> dict[str, Any]:
         integer(detail_limit, "coverage detail limit", 1, 1000)
@@ -63,7 +66,7 @@ class CoverageAudit:
         if genesis is None:
             raise Corrupt("coverage audit has no genesis")
         plan = genesis.state.plan
-        plan.check_dataset(self.dataset)
+        plan.check_dataset(self._dataset_at(genesis.state.cursor))
         position = genesis.state.cursor
         epoch_views: dict[int, EpochCoverage] = {}
         issues: list[CoverageIssue] = []
@@ -81,13 +84,18 @@ class CoverageAudit:
         for selected in reversed(roots[:-1]):
             snapshot = self.store.open(selected)
             if snapshot is None or snapshot.receipt is None:
+                if snapshot is not None and snapshot.receipt is None:
+                    # Data-lineage boundary: no window coverage to audit here.
+                    position = snapshot.state.cursor
+                    continue
                 raise Corrupt("visible generation has no coverage receipt")
             record = snapshot.receipt
-            expected = reference_window(self.dataset, plan, position)
+            expected = reference_window(self.source, plan, position)
             if expected is None:
                 compare(selected.generation, "after_final_epoch", record.start.to_json(), None)
                 break
-            samples = tuple(self.dataset.records[ticket.sample_id] for ticket in expected.tickets)
+            active_dataset = self._dataset_at(position)
+            samples = tuple(active_dataset.records[ticket.sample_id] for ticket in expected.tickets)
             weight = fsum(sample.weight for sample in samples)
             positive = sum(sample.weight > 0 for sample in samples)
             compare(selected.generation, "start", record.start.to_json(), position.to_json())

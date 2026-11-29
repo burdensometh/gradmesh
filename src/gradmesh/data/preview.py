@@ -90,7 +90,7 @@ class PlanPreview:
         for workers in counts:
             microbatch_views = []
             for microbatch in window.microbatches:
-                items = sharder.assign(microbatch, workers)
+                items = sharder.assign(microbatch, workers, self.dataset)
                 rows = tuple(ticket for item in items for ticket in item.tickets)
                 if rows != microbatch:
                     raise RuntimeError("projected rank ownership omitted or repeated a ticket")
@@ -112,7 +112,7 @@ class PlanPreview:
             self.dataset, seed=plan.seed, epochs=plan.epochs,
             window=plan.window_size, microbatch=plan.microbatch_size,
         )
-        ledger = ShardLedger(self.dataset)
+        ledger = ShardLedger()
         cursor = start
         for _ in range(windows):
             window = planner.plan(cursor)

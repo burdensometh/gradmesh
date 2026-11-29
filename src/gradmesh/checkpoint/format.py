@@ -6,12 +6,33 @@ from typing import Any
 from ..codec import digest, encoded, expect_digest, fields, integer, name, number, object_digest
 from ..data import Cursor
 from ..errors import Corrupt, Invalid
-from ..trainer.state import TrainingState
+from ..trainer.state import TrainingPlan, TrainingState
 
 STATE = "state.v1.json"
 META = "snapshot.v1.json"
 RECEIPT = "receipt.v1.json"
 MAX_STATE_BYTES = 8 * 1024 * 1024
+
+
+def _plans_form_one_lineage(previous: TrainingPlan, current: TrainingPlan, receipt: "Receipt") -> bool:
+    """Plans stay identical inside an epoch; only the dataset identity may change at an epoch boundary."""
+    if previous == current:
+        return True
+    if receipt.start.epoch == receipt.end.epoch:
+        return False
+    return _plan_semantics_match(previous, current)
+
+
+def _plan_semantics_match(previous: TrainingPlan, current: TrainingPlan) -> bool:
+    return (
+        previous.model == current.model
+        and previous.optimizer == current.optimizer
+        and previous.seed == current.seed
+        and previous.epochs == current.epochs
+        and previous.window_size == current.window_size
+        and previous.microbatch_size == current.microbatch_size
+        and current.model.width == previous.model.width
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,6 +51,7 @@ class Receipt:
     learning_rate: float
     loss: float | None
     gradient: tuple[float, ...]
+    dataset: str | None = None
 
     def __post_init__(self) -> None:
         name(self.attempt, "receipt attempt")
@@ -40,6 +62,8 @@ class Receipt:
         integer(self.active, "active sample count", 0, self.count)
         integer(self.microbatches, "receipt microbatches", 1, self.count)
         expect_digest(self.coverage_sha256, "window coverage")
+        if self.dataset is not None:
+            expect_digest(self.dataset, "receipt dataset revision")
         if self.end <= self.start or number(self.weight, "receipt weight") < 0:
             raise Invalid("invalid receipt window or weight")
         if number(self.learning_rate, "receipt learning rate") < 0:
@@ -60,20 +84,27 @@ class Receipt:
         return "applied" if self.weight else "zero-weight-skip"
 
     def to_v1(self) -> dict[str, Any]:
-        return {
+        document = {
             "version": 1, "kind": self.kind, "attempt": self.attempt, "group_epoch": self.group_epoch,
             "workers": self.workers, "cursor_start": self.start.to_json(), "cursor_end": self.end.to_json(),
             "committed_step": self.committed_step, "sample_count": self.count, "active_samples": self.active,
             "microbatches": self.microbatches, "coverage_sha256": self.coverage_sha256, "weight": self.weight,
-            "learning_rate": self.learning_rate, "loss_before_update": self.loss, "gradient": list(self.gradient),
+            "learning_rate": self.learning_rate, "loss_before_update": self.loss,
+            "gradient": list(self.gradient),
         }
+        # Omit the revision field on legacy single-dataset receipts so their
+        # canonical bytes stay reproducible.
+        if self.dataset is not None:
+            document["dataset"] = self.dataset
+        return document
 
     @classmethod
     def from_v1(cls, value: Any) -> "Receipt":
         raw = fields(
             value, ("version", "kind", "attempt", "group_epoch", "workers", "cursor_start", "cursor_end",
                     "committed_step", "sample_count", "active_samples", "microbatches", "coverage_sha256",
-                    "weight", "learning_rate", "loss_before_update", "gradient"), "step receipt",
+                    "weight", "learning_rate", "loss_before_update", "gradient"),
+            "step receipt", ("dataset",),
         )
         integer(raw["version"], "receipt version", 1, 1)
         gradient = raw["gradient"]
@@ -84,7 +115,7 @@ class Receipt:
             Cursor.from_json(raw["cursor_end"]), raw["committed_step"], raw["sample_count"], raw["active_samples"],
             raw["microbatches"], raw["coverage_sha256"], number(raw["weight"], "gradient weight"),
             number(raw["learning_rate"], "receipt learning rate"), raw["loss_before_update"],
-            tuple(number(value, "gradient") for value in gradient),
+            tuple(number(value, "gradient") for value in gradient), raw.get("dataset"),
         )
         if raw["kind"] != receipt.kind:
             raise Invalid("receipt kind does not match its weight")
@@ -125,7 +156,8 @@ class Manifest:
             return
         if self.parent is None or self.parent.generation + 1 != self.generation:
             raise Invalid("snapshot parent generation is not its predecessor")
-        expect_digest(self.receipt_digest, "receipt file digest")
+        if self.receipt_digest is not None:
+            expect_digest(self.receipt_digest, "receipt file digest")
 
     def to_v1(self) -> dict[str, Any]:
         return {
@@ -154,8 +186,12 @@ class Snapshot:
             raise Corrupt("snapshot generation disagrees with HEAD or parent reference")
         receipt = self.receipt
         if receipt is None:
-            if self.ref.generation or self.state != TrainingState.initial(self.state.run_id, self.state.plan):
-                raise Corrupt("invalid genesis state")
+            if self.ref.generation == 0:
+                if self.state != TrainingState.initial(self.state.run_id, self.state.plan):
+                    raise Corrupt("invalid genesis state")
+                return
+            # A receipt-less non-genesis snapshot is an epoch data-lineage boundary:
+            # it must keep the cursor, step, weights and tensors of its parent.
             return
         if not self.ref.generation:
             raise Corrupt("genesis may not have a receipt")
@@ -168,10 +204,15 @@ class Snapshot:
 
     def validate_parent(self, parent: "Snapshot") -> None:
         receipt = self.receipt
-        if self.manifest.parent != parent.ref or receipt is None:
+        if self.manifest.parent != parent.ref:
             raise Corrupt("snapshot points to a different parent")
+        if receipt is None:
+            self._validate_lineage_boundary(parent)
+            return
+        if not _plans_form_one_lineage(parent.state.plan, self.state.plan, receipt):
+            raise Corrupt("snapshot and parent do not share one training plan lineage")
         if (
-            parent.state.run_id != self.state.run_id or parent.state.plan != self.state.plan
+            parent.state.run_id != self.state.run_id
             or parent.state.cursor != receipt.start
             or parent.state.step + bool(receipt.weight) != self.state.step
             or parent.state.weight_seen + receipt.weight != self.state.weight_seen
@@ -181,6 +222,23 @@ class Snapshot:
             self.state.parameters != parent.state.parameters or self.state.velocity != parent.state.velocity
         ):
             raise Corrupt("skipped snapshot changed optimizer state")
+
+    def _validate_lineage_boundary(self, parent: "Snapshot") -> None:
+        previous, current = parent.state, self.state
+        if previous.run_id != current.run_id:
+            raise Corrupt("data-lineage boundary changed the run identity")
+        if previous.cursor != current.cursor or previous.step != current.step:
+            raise Corrupt("data-lineage boundary may not advance the training cursor or step")
+        if previous.weight_seen != current.weight_seen:
+            raise Corrupt("data-lineage boundary may not change consumed weight")
+        if previous.parameters != current.parameters or previous.velocity != current.velocity:
+            raise Corrupt("data-lineage boundary may not change optimizer tensors")
+        if current.cursor.ordinal != 0 or current.cursor.epoch == 0:
+            raise Corrupt("data-lineage boundary must sit exactly on a new epoch start")
+        if not _plan_semantics_match(previous.plan, current.plan):
+            raise Corrupt("data-lineage boundary changed an immutable training semantic")
+        if current.plan.dataset == previous.plan.dataset:
+            raise Corrupt("data-lineage boundary does not activate a new dataset revision")
 
 
 class SnapshotCodecV1:

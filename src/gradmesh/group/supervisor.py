@@ -54,7 +54,7 @@ class GroupSupervisor:
         clock: Clock = monotonic, hook: Hook = no_fault, frame_filter: FrameFilter = accept_frame,
         startup_pause: StartupPause | None = None,
     ):
-        self.dataset = dataset
+        self.dataset = dataset.resolve()
         self.execution = execution
         self.reserve_epoch = reserve_epoch
         self.clock = clock
@@ -70,6 +70,22 @@ class GroupSupervisor:
         self.group_epoch: int | None = None
         self.width = execution.workers
         self.prepared: StateClaim | None = None
+
+    def use_dataset(self, dataset: Path) -> None:
+        """Point freshly spawned groups at a new immutable revision bundle."""
+        path = dataset.resolve()
+        if self._workers and path != self.dataset:
+            raise ProtocolError("the dataset revision cannot change while a worker group is active")
+        self.dataset = path
+
+    def replace_group(self) -> None:
+        """Close every worker at a planned reconfiguration without shrinking the group.
+
+        A dataset revision changes the bundle each worker opened at spawn, so
+        survivor processes cannot be rebound: the next ``start`` spawns a
+        full-width group against the new bundle under a new group epoch.
+        """
+        self.close()
 
     def __enter__(self) -> "GroupSupervisor":
         return self

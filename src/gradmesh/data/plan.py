@@ -7,6 +7,7 @@ from typing import Any
 from ..codec import expect_digest, fields, integer, name, object_digest
 from ..errors import Invalid
 from .dataset import Dataset
+from .lineage import DatasetHistory
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -74,32 +75,44 @@ class Window:
 
 
 class WindowPlanner:
-    def __init__(self, dataset: Dataset, *, seed: int, epochs: int, window: int, microbatch: int):
-        self.dataset = dataset
+    def __init__(
+        self, source: Dataset | DatasetHistory, *, seed: int, epochs: int, window: int, microbatch: int,
+    ):
+        self.history = source if isinstance(source, DatasetHistory) else None
+        self.dataset = source if isinstance(source, Dataset) else None
         self.seed = integer(seed, "shuffle seed")
         self.epochs = integer(epochs, "epoch count", 1, 1_000_000)
         self.window = integer(window, "window size", 1, 8192)
         self.microbatch = integer(microbatch, "microbatch size", 1, self.window)
         self._epoch = -1
         self._ids: tuple[str, ...] = ()
-        self._identity = dataset.identity.fingerprint
+        self._identity = (
+            source.lineage.base_fingerprint if isinstance(source, DatasetHistory)
+            else source.identity.fingerprint
+        )
+
+    def _dataset_for(self, epoch: int) -> Dataset:
+        if self.history is not None:
+            return self.history.at_epoch(epoch)
+        return self.dataset  # type: ignore[return-value]
 
     def plan(self, cursor: Cursor) -> Window | None:
-        count = self.dataset.identity.count
+        active = self._dataset_for(cursor.epoch)
+        count = active.identity.count
         if cursor.epoch == self.epochs and cursor.ordinal == 0:
             return None
         if cursor.epoch >= self.epochs or cursor.ordinal >= count:
             raise Invalid("cursor is outside the training plan")
         if self._epoch != cursor.epoch:
             self._ids = tuple(sorted(
-                self.dataset.records,
+                active.records,
                 key=lambda key: (object_digest([self.seed, cursor.epoch, key]), key),
             ))
             self._epoch = cursor.epoch
         stop = min(cursor.ordinal + self.window, count)
         end = Cursor(cursor.epoch + 1, 0) if stop == count else Cursor(cursor.epoch, stop)
         tickets = tuple(
-            SampleTicket(self._identity, cursor.epoch, i, self._ids[i])
+            SampleTicket(active.identity.fingerprint, cursor.epoch, i, self._ids[i])
             for i in range(cursor.ordinal, stop)
         )
         return Window(cursor, end, tuple(
@@ -125,10 +138,9 @@ class Shard:
 class ShardLedger:
     """A fixed global window partitioned into contiguous, rank-owned spans."""
 
-    def __init__(self, dataset: Dataset):
-        self.dataset = dataset
-
-    def assign(self, tickets: tuple[SampleTicket, ...], ranks: int) -> tuple[Shard, ...]:
+    def assign(
+        self, tickets: tuple[SampleTicket, ...], ranks: int, dataset: Dataset,
+    ) -> tuple[Shard, ...]:
         integer(ranks, "ranks", 1, 64)
         quotient, spare = divmod(len(tickets), ranks)
         offset = 0
@@ -137,6 +149,6 @@ class ShardLedger:
             length = quotient + (rank < spare)
             owned = tickets[offset : offset + length]
             offset += length
-            weights = tuple(self.dataset.records[item.sample_id].weight for item in owned)
+            weights = tuple(dataset.records[item.sample_id].weight for item in owned)
             shards.append(Shard(rank, owned, sum(x > 0 for x in weights), fsum(weights), coverage(owned)))
         return tuple(shards)

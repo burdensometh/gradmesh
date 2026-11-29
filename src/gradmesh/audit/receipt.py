@@ -64,7 +64,7 @@ class ReceiptReader:
             current = self.store.manifest(current).parent
         for ref in list(reversed(refs))[:limit]:
             row = self.store.open(ref)
-            if row is not None:
+            if row is not None and row.receipt is not None:
                 yield StepView.of(row)
 
     @staticmethod

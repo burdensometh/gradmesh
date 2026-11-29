@@ -35,7 +35,7 @@ class WireAndCollectiveTests(unittest.TestCase):
             write_fixture(root)
             dataset = open_dataset(root)
             window = WindowPlanner(dataset, seed=7, epochs=1, window=2, microbatch=2).plan(Cursor())
-            shards = ShardLedger(dataset).assign(window.tickets, 3)
+            shards = ShardLedger().assign(window.tickets, 3, dataset)
             layout = ModelSpec("linear", 2).layout
             members = tuple(Member(2, rank, 65 + rank) for rank in range(3))
             round_key = Round("run", 2, "attempt", 1, 0, "1" * 64)

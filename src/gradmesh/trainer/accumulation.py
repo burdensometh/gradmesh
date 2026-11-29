@@ -123,7 +123,7 @@ class WindowAccumulator:
 
 def execute_window(
     dataset: Dataset, snapshot: Snapshot, window: Window, group: GroupSupervisor,
-    attempt: str, hook: Hook,
+    attempt: str, hook: Hook, *, stamp_revision: bool = False,
 ) -> Proposal:
     state = snapshot.state
     layout = state.plan.model.layout
@@ -132,12 +132,15 @@ def execute_window(
         raise ProtocolError("worker group is unprepared for the current snapshot")
     if group.group_epoch is None:
         raise ProtocolError("worker group is not running")
-    shards = ShardLedger(dataset)
+    revision = window.tickets[0].dataset
+    if revision != dataset.identity.fingerprint or any(ticket.dataset != revision for ticket in window.tickets):
+        raise ProtocolError("window revision does not match the active dataset")
+    shards = ShardLedger()
     accumulator = WindowAccumulator(window, layout.size)
     rounds = []
     for index, tickets in enumerate(window.microbatches):
         step = Round(state.run_id, group.group_epoch, attempt, state.step + 1, index, claim.state)
-        partitions = shards.assign(tickets, group.width)
+        partitions = shards.assign(tickets, group.width, dataset)
         collective = StepCollective(step, group.members, Reducer(layout, group.execution.bucket_size, partitions))
         start = perf_counter_ns()
         deadline = group.deadline()
@@ -178,6 +181,7 @@ def execute_window(
         attempt, group.group_epoch, group.width, window.start, window.end, candidate.step,
         window.sample_count, active, len(window.microbatches), window.identity, weight,
         state.plan.optimizer.rate, loss, gradient,
+        revision if stamp_revision else None,
     )
     hook(BoundaryEvent(
         Boundary.WINDOW_PREPARED, group.group_epoch, state.step + 1, snapshot.ref.generation,

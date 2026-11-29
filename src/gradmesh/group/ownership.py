@@ -7,13 +7,27 @@ from ..collective.messages import CollectiveValue, WorkAssignment
 from ..collective.protocol import Member
 from ..data import Dataset, SampleTicket, Window, WindowPlanner
 from ..errors import ProtocolError
-from ..trainer.state import TrainingState
+from ..trainer.state import TrainingPlan, TrainingState
 
 
 @dataclass(frozen=True, slots=True)
 class ScheduleShape:
     group_size: int
     bucket_size: int
+
+
+def _plans_agree(previous: TrainingPlan, current: TrainingPlan) -> bool:
+    """Only the dataset identity may change, and only together with an epoch boundary."""
+    if previous == current:
+        return True
+    return (
+        previous.model == current.model
+        and previous.optimizer == current.optimizer
+        and previous.seed == current.seed
+        and previous.epochs == current.epochs
+        and previous.window_size == current.window_size
+        and previous.microbatch_size == current.microbatch_size
+    )
 
 
 class WorkerOwnership:
@@ -77,7 +91,7 @@ class WorkerOwnership:
         window = self._get_window()
         if self._pending or self._microbatch != len(window.microbatches):
             raise ProtocolError("worker cannot advance a partly reduced training window")
-        if updated.cursor != window.end or updated.plan != previous.plan:
+        if updated.cursor != window.end or not _plans_agree(updated.plan, previous.plan):
             raise ProtocolError("worker commit does not advance the window exactly")
         samples = tuple(self.dataset.records[ticket.sample_id] for ticket in window.tickets)
         expected_weight = fsum(row.weight for row in samples)

@@ -21,6 +21,7 @@ from .codec import canonical, decode, fields, integer, limited_read
 from .config import Config
 from .data import Cursor, Sample, open_dataset, write_dataset
 from .data.dataset import MAX_DATASET_BYTES, MAX_ROWS, MAX_WIDTH
+from .data.lineage import LineageStore
 from .data.preview import PlanPreview
 from .errors import MeshError
 from .trainer.engine import Trainer
@@ -73,13 +74,23 @@ def _events(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_source(workspace: Path, dataset: Any):
+    """Use the workspace's revision history when present, else the supplied bundle."""
+    registry = LineageStore(workspace)
+    lineage = registry.read()
+    if lineage is None:
+        return dataset
+    return registry.open_history(lineage)
+
+
 def _verify(args: argparse.Namespace) -> int:
     dataset = open_dataset(args.dataset)
     store = SnapshotStore(args.workspace)
+    source = _audit_source(args.workspace, dataset)
     head = store.head()
     settings = {"atol": args.absolute_tolerance, "rtol": args.relative_tolerance}
-    reference = ReferenceRunner(dataset, **settings) if args.precision is None else PrecisionReference(
-        dataset, precision=args.precision, **settings,
+    reference = ReferenceRunner(source, **settings) if args.precision is None else PrecisionReference(
+        source, precision=args.precision, **settings,
     )
     diff = reference.compare(store, head=head)
     show({
@@ -102,7 +113,9 @@ def _compare(args: argparse.Namespace) -> int:
 
 
 def _coverage(args: argparse.Namespace) -> int:
-    audit = CoverageAudit(open_dataset(args.dataset), SnapshotStore(args.workspace))
+    dataset = open_dataset(args.dataset)
+    source = _audit_source(args.workspace, dataset)
+    audit = CoverageAudit(source, SnapshotStore(args.workspace))
     report = audit.check(through=args.through, detail_limit=args.limit)
     show(report)
     return 0 if report["verified"] else 1
@@ -115,7 +128,9 @@ def _inventory(args: argparse.Namespace) -> int:
 
 
 def _explain(args: argparse.Namespace) -> int:
-    explanation = GradientExplainer(open_dataset(args.dataset), SnapshotStore(args.workspace)).explain(
+    dataset = open_dataset(args.dataset)
+    source = _audit_source(args.workspace, dataset)
+    explanation = GradientExplainer(source, SnapshotStore(args.workspace)).explain(
         generation=args.generation, tensor=args.tensor, address=tuple(args.coordinate), precision=args.precision,
     )
     show(explanation.to_json(limit=integer(args.limit, "explanation limit", 0, 8192)))
@@ -143,7 +158,10 @@ def _preview(args: argparse.Namespace) -> int:
 
 def _checkpoint(args: argparse.Namespace) -> int:
     if args.action == "export":
-        data = export_checkpoint(SnapshotStore(args.workspace), args.path, generation=args.generation)
+        legacy_base = None if args.dataset is None else open_dataset(args.dataset)
+        data = export_checkpoint(
+            SnapshotStore(args.workspace), args.path, generation=args.generation, legacy_base=legacy_base,
+        )
     else:
         required = None if args.dataset is None else open_dataset(args.dataset).identity.fingerprint
         if args.action == "check":
@@ -158,6 +176,15 @@ def _dataset(args: argparse.Namespace) -> int:
     if args.action == "read":
         show(open_dataset(args.path).identity.to_v1())
         return 0
+    if args.action == "append":
+        lineage = Trainer(args.workspace, args.dataset).register_samples(
+            args.path, effective_epoch=args.effective_epoch,
+        )
+        show({
+            "lineage": lineage.to_v1(),
+            "activated": lineage.head.to_v1(),
+        })
+        return 0
     doc = fields(
         decode(limited_read(args.input, MAX_DATASET_BYTES)),
         ("name", "feature_width", "records"), "dataset source",
@@ -168,6 +195,14 @@ def _dataset(args: argparse.Namespace) -> int:
     rows = tuple(Sample.from_json(value, width) for value in doc["records"])
     result = write_dataset(args.path, label=doc["name"], width=width, samples=rows)
     show(result.to_v1())
+    return 0
+
+
+def _lineage(args: argparse.Namespace) -> int:
+    lineage = LineageStore(args.workspace).read()
+    if lineage is None:
+        raise MeshError("workspace has no dataset lineage register")
+    show(lineage.to_v1())
     return 0
 
 
@@ -239,17 +274,24 @@ def _parser() -> argparse.ArgumentParser:
     preview.add_argument("--epoch", type=int, default=0)
     preview.add_argument("--ordinal", type=int, default=0)
     preview.add_argument("--ordinals", action="store_true")
-    dataset = _action(sub, "dataset", "read or write a v1 dataset", _dataset)
+    dataset = _action(sub, "dataset", "read, write, or append a v1 dataset", _dataset)
     mode = dataset.add_subparsers(dest="action", required=True)
     mode.add_parser("read").add_argument("path", type=Path)
     make = mode.add_parser("write")
     make.add_argument("path", type=Path)
     make.add_argument("input", type=Path)
+    append = mode.add_parser("append", help="register additional samples for a future epoch")
+    append.add_argument("path", type=Path, help="candidate v1 dataset containing only existing plus new samples")
+    append.add_argument("--workspace", type=Path, required=True)
+    append.add_argument("--dataset", type=Path, required=True, help="the run's current v1 dataset bundle")
+    append.add_argument("--effective-epoch", type=int, required=True)
+    _workspace(_action(sub, "lineage", "inspect the append-only dataset revision register", _lineage))
     checkpoints = _action(sub, "checkpoint", "transfer a v1 committed snapshot lineage", _checkpoint)
     actions = checkpoints.add_subparsers(dest="action", required=True)
     exporter = _workspace(actions.add_parser("export"))
     exporter.add_argument("path", type=Path)
     exporter.add_argument("--generation", type=int)
+    exporter.add_argument("--dataset", type=Path, help="base dataset, needed to migrate a legacy workspace")
     check = actions.add_parser("check")
     check.add_argument("path", type=Path)
     check.add_argument("--dataset", type=Path)

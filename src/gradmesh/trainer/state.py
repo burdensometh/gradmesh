@@ -49,6 +49,11 @@ class TrainingPlan:
         if dataset.identity.fingerprint != self.dataset or self.model.width != dataset.identity.width:
             raise Invalid("dataset identity or model width does not match this training plan")
 
+    def check_width(self, dataset: Dataset) -> None:
+        """A later revision keeps the model width even though its identity changes."""
+        if self.model.width != dataset.identity.width:
+            raise Invalid("dataset revision width does not match this training plan")
+
     def to_json(self) -> dict[str, Any]:
         return {
             "dataset": self.dataset, "model": self.model.to_json(), "optimizer": self.optimizer.to_json(),

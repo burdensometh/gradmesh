@@ -37,7 +37,7 @@ class DataTests(unittest.TestCase):
         while (window := planner.plan(cursor)) is not None:
             self.assertEqual(window, reference_window(dataset, plan, cursor))
             for micro in window.microbatches:
-                allocations = ShardLedger(dataset).assign(micro, 4)
+                allocations = ShardLedger().assign(micro, 4, dataset)
                 self.assertEqual([shard.rank for shard in allocations], [0, 1, 2, 3])
                 self.assertEqual(tuple(ticket for shard in allocations for ticket in shard.tickets), micro)
                 self.assertTrue(any(not shard.tickets for shard in allocations))
