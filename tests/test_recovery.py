@@ -111,6 +111,42 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(result.reformations, 1)
             self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
 
+    def test_interrupt_during_coalesced_bucket_write_replays_only_open_window(self):
+        # With bucket_size=1 the worker merges every bucket frame into one
+        # write window. Killing a rank while that merged write is outstanding
+        # must replay only the uncommitted window; the already committed window
+        # stays visible and every delivered frame still counts once.
+        killed = []
+
+        def hook(event):
+            if (
+                event.boundary == Boundary.CONTRIBUTION
+                and event.details["kind"] == "bucket"
+                and event.generation >= 1
+                and not killed
+            ):
+                killed.append((event.generation, event.rank))
+                event.terminate(event.rank)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = settings()
+            config = replace(base, execution=replace(base.execution, bucket_size=1))
+            result = Trainer(root, DEMO, config, hook=hook).run(max_windows=2)
+            self.assertEqual(len(killed), 1)
+            self.assertEqual(killed[0][0], 1)
+            self.assertEqual(result.reformations, 1)
+            self.assertEqual(result.replayed_records, 4)
+            self.assertEqual(result.commit_generation, 2)
+            store = SnapshotStore(root)
+            self.assertEqual(store.head().generation, 2)
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(store))
+            rounds = [
+                raw for event in EventJournal.read(root) if event.kind == "round_measurements"
+                for raw in event.detail["rounds"]
+            ]
+            self.assertEqual(sum(row["duplicate_frames"] for row in rounds), 0)
+
     def test_surviving_workers_rebind_new_group_without_reusing_old_authority(self):
         for boundary in (Boundary.CONTRIBUTION, Boundary.HEAD_PUBLISHED):
             lost = []

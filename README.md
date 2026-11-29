@@ -22,6 +22,8 @@ Each committed window atomically publishes one `HEAD` with parameter state, velo
 
 Set `reuse_workers = true` in the execution settings to rebind healthy processes on a new group epoch. They clear the previous attempt, retain their process incarnation, and install the selected `HEAD` before accepting new assignments. The default replaces the whole group. If rebind fails, the attempted group is closed and the next retry starts fresh workers.
 
+A worker merges the gradient bucket frames of one microbatch into bounded write windows before they touch the socket: each microbatch's buckets leave the process in one `sendall` write, followed by the seal in its own write, so small bucket divisions no longer cost one write per bucket. A buffered window holds at most 32 frames or 1,048,576 encoded bytes; reaching either bound flushes the current window and opens the next, and a single frame larger than the byte bound is emitted on its own. The wire frame stream, frame order, seal validation, and exact duplicate accounting are unchanged, and `WireStats` reports both frame counts and the raw `send_calls` write count. If a worker is interrupted while a merged write is outstanding, only that uncommitted window is replayed from `HEAD`; every published window remains visible and a redelivered frame still counts exactly once.
+
 `gradmesh verify` uses an independent dense single-process reference. Ticket coverage, cursor, counts, and optimizer step must match exactly. Every committed loss, gradient coordinate, parameter, and velocity is compared with `abs(actual-expected) <= 1e-10 + 1e-9*abs(expected)`.
 
 ## V1 formats and inspection

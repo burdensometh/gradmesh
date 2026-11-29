@@ -170,7 +170,7 @@ class TrainingProfile:
         self._sessions += 1
         raw = fields(
             event.detail.get("wire"),
-            ("sent_frames", "received_frames", "sent_bytes", "received_bytes", "polls"),
+            ("sent_frames", "received_frames", "sent_bytes", "received_bytes", "send_calls", "polls"),
             "session wire counters",
         )
         self._wire.update({key: integer(value, key) for key, value in raw.items()})

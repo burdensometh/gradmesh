@@ -116,11 +116,16 @@ class WorkerState:
             loss_terms.append(current.kernel.add(sample, numerator))
             weights.append(sample.weight)
         duration = perf_counter_ns() - started
+        # Coalesce the per-bucket gradient frames into bounded write windows:
+        # every bucket of one microbatch leaves the worker in one socket write
+        # (plus one flush), instead of one write per bucket. The seal stays a
+        # separate write so the contribution boundary is unchanged.
         for bucket in params.buckets(work.bucket_size):
-            self._send(
-                "bucket", {"address": address.to_json(), "index": bucket.index,
-                           "vector": numerator[bucket.start:bucket.stop]},
+            self.channel.buffer_send(
+                Frame("bucket", {"address": address.to_json(), "index": bucket.index,
+                                 "vector": numerator[bucket.start:bucket.stop]}),
             )
+        self.channel.flush()
         self._send(
             "seal", {"address": address.to_json(), "tickets": coverage(tickets), "count": len(tickets),
                      "active": sum(value > 0 for value in weights), "weight": fsum(weights), "loss": fsum(loss_terms),
