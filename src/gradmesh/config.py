@@ -8,7 +8,7 @@ from typing import Any
 from .codec import fields, integer, limited_read, number
 from .data import Dataset
 from .errors import Invalid
-from .trainer.model import ModelSpec
+from .trainer.model import LossSpec, ModelSpec
 from .trainer.state import OptimizerSpec, TrainingPlan
 
 
@@ -51,11 +51,12 @@ class Config:
     microbatch_size: int = 3
     optimizer: OptimizerSpec = OptimizerSpec()
     execution: Execution = Execution()
+    loss: LossSpec = LossSpec()
 
     def plan(self, data: Dataset) -> TrainingPlan:
         return TrainingPlan(
             data.identity.fingerprint, ModelSpec(self.kind, data.identity.width, self.hidden), self.optimizer,
-            self.seed, self.epochs, self.window_size, self.microbatch_size,
+            self.seed, self.epochs, self.window_size, self.microbatch_size, self.loss,
         )
 
     @classmethod
@@ -64,7 +65,7 @@ class Config:
             raw = tomllib.loads(limited_read(path, 65_536).decode("utf-8"))
         except (UnicodeError, tomllib.TOMLDecodeError) as exc:
             raise Invalid(f"invalid TOML config: {exc}") from exc
-        config = fields(raw, (), "configuration", ("training", "optimizer", "execution"))
+        config = fields(raw, (), "configuration", ("training", "optimizer", "execution", "loss"))
         training = fields(
             config.get("training", {}), (), "training",
             ("kind", "hidden", "seed", "epochs", "window_size", "microbatch_size"),
@@ -75,5 +76,20 @@ class Config:
             number(optimizer.get("learning_rate", defaults.rate), "learning rate"),
             number(optimizer.get("momentum", defaults.momentum), "momentum"),
         )
+        loss = cls._load_loss(config.get("loss", {}))
         execution = Execution.from_config(config.get("execution", {}))
-        return cls(**training, optimizer=policy, execution=execution)
+        return cls(**training, optimizer=policy, execution=execution, loss=loss)
+
+    @staticmethod
+    def _load_loss(section: dict[str, Any]) -> LossSpec:
+        raw = fields(section, (), "loss", ("kind", "threshold"))
+        kind = raw.get("kind", "squared")
+        if kind == "squared":
+            if "threshold" in raw:
+                raise Invalid("the squared loss does not take a threshold")
+            return LossSpec()
+        if kind == "huber":
+            if "threshold" not in raw:
+                raise Invalid("the Huber loss requires a positive threshold")
+            return LossSpec("huber", number(raw["threshold"], "Huber threshold"))
+        raise Invalid("loss kind must be squared or huber")

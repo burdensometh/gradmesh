@@ -121,8 +121,13 @@ class GradientExplainer:
             for partition in sharder.assign(batch, ranks):
                 for ticket in partition.tickets:
                     row = self.dataset.records[ticket.sample_id]
-                    gradient, loss = sample_gradient(plan.model, parent.state.parameters, row)
-                    output.append(SampleTerm(ticket, index, partition.rank, row.weight, gradient[coordinate.flat], loss))
+                    gradient, loss_value = sample_gradient(
+                        plan.model, parent.state.parameters, row, plan.loss
+                    )
+                    output.append(SampleTerm(
+                        ticket, index, partition.rank, row.weight,
+                        gradient[coordinate.flat], loss_value,
+                    ))
         return tuple(output)
 
     def _decimal(self, parent: Snapshot, window: Window, coordinate: Coordinate, precision: int) -> str:
@@ -131,7 +136,10 @@ class GradientExplainer:
             context.prec = precision
             parameters = tuple(Decimal.from_float(float(value)) for value in parent.state.parameters)
             numerator = sum((
-                decimal_terms(parent.state.plan.model, parameters, self.dataset.records[ticket.sample_id])[0][coordinate.flat]
+                decimal_terms(
+                    parent.state.plan.model, parameters,
+                    self.dataset.records[ticket.sample_id], parent.state.plan.loss,
+                )[0][coordinate.flat]
                 for ticket in window.tickets
             ), Decimal(0))
             return str(numerator)

@@ -75,7 +75,8 @@ class WorkerState:
             self.startup.wait_at_install(self.member)
         if self.ownership is None:
             self.ownership = WorkerOwnership(self.dataset, self.member, state)
-        self.prepared = PreparedState(claim, state, Kernel(state.plan.model, state.parameters))
+        kernel = Kernel(state.plan.model, state.parameters, state.plan.loss)
+        self.prepared = PreparedState(claim, state, kernel)
         self.handover = None
         self.last_round = None
         kind = "committed" if frame.kind == "commit" else "ready"

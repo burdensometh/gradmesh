@@ -6,7 +6,7 @@ from typing import TypeAlias
 from ..codec import integer
 from ..data import Dataset, Sample, Window
 from ..errors import Invalid, MeshError
-from ..trainer.model import ModelSpec
+from ..trainer.model import LossSpec, ModelSpec
 from ..trainer.state import TrainingState
 from .reference import Expected, ReferenceRunner, _stable_coverage
 
@@ -14,6 +14,17 @@ DVector: TypeAlias = tuple[Decimal, ...]
 _ZERO = Decimal(0)
 _ONE = Decimal(1)
 _TWO = Decimal(2)
+
+
+def _objective(loss: LossSpec, residual: Decimal) -> tuple[Decimal, Decimal]:
+    if loss.kind == "squared":
+        return residual * residual / _TWO, residual
+    threshold = Decimal(loss.threshold)
+    magnitude = abs(residual)
+    if magnitude <= threshold:
+        return residual * residual / _TWO, residual
+    slope = threshold if residual >= _ZERO else -threshold
+    return threshold * (magnitude - threshold / _TWO), slope
 
 
 def _float_to_decimal(value: float) -> Decimal:
@@ -27,16 +38,20 @@ def _squash(value: Decimal) -> Decimal:
     return -reduced if value.is_signed() else reduced
 
 
-def _linear(parameters: DVector, row: DVector, target: Decimal, weight: Decimal) -> tuple[DVector, Decimal]:
+def _linear(
+    parameters: DVector, row: DVector, target: Decimal, weight: Decimal, loss: LossSpec,
+) -> tuple[DVector, Decimal]:
     prediction = parameters[-1] + sum((a * b for a, b in zip(parameters[:-1], row, strict=True)), _ZERO)
     residual = prediction - target
-    upstream = weight * residual
+    unweighted, derivative = _objective(loss, residual)
+    upstream = weight * derivative
     parts = tuple(upstream * item for item in (*row, _ONE))
-    return parts, upstream * residual / _TWO
+    return parts, weight * unweighted
 
 
 def _mlp(
-    spec: ModelSpec, parameter: DVector, row: DVector, target: Decimal, weight: Decimal,
+    spec: ModelSpec, parameter: DVector, row: DVector, target: Decimal,
+    weight: Decimal, loss: LossSpec,
 ) -> tuple[DVector, Decimal]:
     width, hidden = spec.width, spec.hidden
     bias = width * hidden
@@ -51,13 +66,14 @@ def _mlp(
     residual = parameter[-1] - target
     for index, activation in enumerate(activations):
         residual += activation * parameter[output + index]
-    factor = weight * residual
+    _, derivative = _objective(loss, residual)
+    factor = weight * derivative
     back = []
     for index, value in enumerate(activations):
         back.append(factor * parameter[output + index] * (_ONE - value * value))
     incoming = tuple(back[index] * feature for index in range(hidden) for feature in row)
     upper = tuple(value * factor for value in activations)
-    return (*incoming, *back, *upper, factor), factor * residual / _TWO
+    return (*incoming, *back, *upper, factor), weight * _objective(loss, residual)[0]
 
 
 def _features(sample: Sample, width: int) -> DVector:
@@ -67,15 +83,18 @@ def _features(sample: Sample, width: int) -> DVector:
     return tuple(values)
 
 
-def decimal_terms(spec: ModelSpec, parameters: DVector, sample: Sample) -> tuple[DVector, Decimal]:
+def decimal_terms(
+    spec: ModelSpec, parameters: DVector, sample: Sample, loss: LossSpec | None = None,
+) -> tuple[DVector, Decimal]:
+    loss = LossSpec() if loss is None else loss
     if not sample.weight:
         return (_ZERO,) * len(parameters), _ZERO
     row = _features(sample, spec.width)
     target = _float_to_decimal(sample.target)
     mass = _float_to_decimal(sample.weight)
     if spec.kind == "linear":
-        return _linear(parameters, row, target, mass)
-    return _mlp(spec, parameters, row, target, mass)
+        return _linear(parameters, row, target, mass, loss)
+    return _mlp(spec, parameters, row, target, mass, loss)
 
 
 class PrecisionReference(ReferenceRunner):
@@ -108,8 +127,8 @@ class PrecisionReference(ReferenceRunner):
                 continue
             active += 1
             total_weight += _float_to_decimal(sample.weight)
-            contribution, loss = decimal_terms(model, parameters, sample)
-            total_loss += loss
+            contribution, loss_value = decimal_terms(model, parameters, sample, state.plan.loss)
+            total_loss += loss_value
             for coordinate, value in enumerate(contribution):
                 accumulated[coordinate] += value
         coverage = _stable_coverage(window)

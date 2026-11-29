@@ -4,10 +4,64 @@ from dataclasses import dataclass
 from math import isfinite, tanh
 from typing import Any
 
-from ..codec import fields, integer, object_digest
+from ..codec import fields, integer, number, object_digest
 from ..data.dataset import MAX_WIDTH, Sample
 from ..errors import Invalid, MeshError
 from .layout import MAX_PARAMETERS, ParameterLayout, Segment
+
+
+@dataclass(frozen=True, slots=True)
+class LossSpec:
+    """Per-sample regression objective.
+
+    ``squared`` keeps the historic half-squared residual. ``huber`` stays
+    half-squared while ``|residual|`` is at the threshold and switches to a
+    linear branch beyond it; both branches share the slope ``threshold`` at
+    the junction, so the derivative is continuous on both sides.
+    """
+
+    kind: str = "squared"
+    threshold: float = 0.0
+
+    def __post_init__(self) -> None:
+        number(self.threshold, "loss threshold")
+        if self.kind == "squared":
+            if self.threshold:
+                raise Invalid("the squared loss does not take a threshold")
+        elif self.kind == "huber":
+            if self.threshold <= 0.0:
+                raise Invalid("the Huber threshold must be a positive finite number")
+        else:
+            raise Invalid("loss kind must be squared or huber")
+
+    def objective(self, residual: float) -> tuple[float, float]:
+        """Return the unweighted objective and its derivative at ``residual``."""
+        if self.kind == "squared":
+            return 0.5 * residual * residual, residual
+        magnitude = abs(residual)
+        if magnitude <= self.threshold:
+            return 0.5 * residual * residual, residual
+        linear = self.threshold * (magnitude - 0.5 * self.threshold)
+        return linear, self.threshold if residual > 0.0 else -self.threshold
+
+    def to_json(self) -> dict[str, Any]:
+        if self.kind == "squared":
+            return {"kind": "squared"}
+        return {"kind": "huber", "threshold": float(self.threshold)}
+
+    @classmethod
+    def from_json(cls, value: Any) -> "LossSpec":
+        raw = fields(value, ("kind",), "loss", ("threshold",))
+        kind = raw["kind"]
+        if kind == "squared":
+            if "threshold" in raw:
+                raise Invalid("the squared loss does not take a threshold")
+            return cls("squared", 0.0)
+        if kind == "huber":
+            if "threshold" not in raw:
+                raise Invalid("the Huber loss requires a positive threshold")
+            return cls("huber", number(raw["threshold"], "Huber threshold"))
+        raise Invalid("loss kind must be squared or huber")
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,9 +124,12 @@ class LocalGradient:
 
 
 class Kernel:
-    def __init__(self, spec: ModelSpec, parameters: tuple[float, ...]):
+    def __init__(
+        self, spec: ModelSpec, parameters: tuple[float, ...], loss: LossSpec | None = None,
+    ):
         self.spec = spec
         self.parameters = spec.layout.validate_vector(parameters, "parameters")
+        self.loss = LossSpec() if loss is None else loss
 
     def evaluate(self, sample: Sample) -> LocalGradient:
         sample.validate_width(self.spec.width)
@@ -98,11 +155,12 @@ class Kernel:
         for feature, value in sample.features:
             predicted += parameters[feature] * value
         residual = predicted - sample.target
-        upstream = sample.weight * residual
+        unweighted, derivative = self.loss.objective(residual)
+        upstream = sample.weight * derivative
         for feature, value in sample.features:
             gradient[feature] += upstream * value
         gradient[bias] += upstream
-        return 0.5 * upstream * residual
+        return sample.weight * unweighted
 
     def _mlp(self, sample: Sample, gradient: list[float]) -> float:
         width, hidden_count = self.spec.width, self.spec.hidden
@@ -121,7 +179,8 @@ class Kernel:
             predicted += theta[outgoing + unit] * activation
 
         residual = predicted - sample.target
-        scaled = sample.weight * residual
+        unweighted, derivative = self.loss.objective(residual)
+        scaled = sample.weight * derivative
         gradient[output_bias] += scaled
         for unit, activation in enumerate(hidden):
             gradient[outgoing + unit] += scaled * activation
@@ -129,4 +188,4 @@ class Kernel:
             gradient[hidden_bias + unit] += backward
             for col, signal in sample.features:
                 gradient[unit * width + col] += backward * signal
-        return 0.5 * scaled * residual
+        return sample.weight * unweighted

@@ -9,8 +9,18 @@ from typing import Any
 from ..checkpoint import Snapshot, SnapshotRef, SnapshotStore
 from ..data import Cursor, Dataset, Sample, SampleTicket, Window
 from ..errors import Corrupt, Invalid
-from ..trainer.model import ModelSpec
+from ..trainer.model import LossSpec, ModelSpec
 from ..trainer.state import TrainingPlan, TrainingState
+
+
+def _objective(loss: LossSpec, residual: float) -> tuple[float, float]:
+    if loss.kind == "squared":
+        return 0.5 * residual * residual, residual
+    magnitude = abs(residual)
+    if magnitude <= loss.threshold:
+        return 0.5 * residual * residual, residual
+    slope = loss.threshold if residual > 0.0 else -loss.threshold
+    return loss.threshold * (magnitude - 0.5 * loss.threshold), slope
 
 
 def _order_key(seed: int, epoch: int, row: str) -> tuple[bytes, str]:
@@ -66,14 +76,16 @@ def score(spec: ModelSpec, parameters: tuple[float, ...], sample: Sample) -> flo
 
 
 def sample_gradient(
-    spec: ModelSpec, parameters: tuple[float, ...], sample: Sample,
+    spec: ModelSpec, parameters: tuple[float, ...], sample: Sample, loss: LossSpec | None = None,
 ) -> tuple[tuple[float, ...], float]:
+    loss = LossSpec() if loss is None else loss
     if not sample.weight:
         return (0.0,) * len(parameters), 0.0
     row = dense_row(sample, spec.width)
     residual = score(spec, parameters, sample) - sample.target
-    error = 0.5 * sample.weight * residual**2
-    multiplier = sample.weight * residual
+    unweighted, derivative = _objective(loss, residual)
+    error = sample.weight * unweighted
+    multiplier = sample.weight * derivative
     if spec.kind == "linear":
         return tuple(value * multiplier for value in (*row, 1.0)), error
 
@@ -92,7 +104,9 @@ def sample_gradient(
 
 def finite_difference(
     spec: ModelSpec, parameters: tuple[float, ...], sample: Sample, *, epsilon: float = 1e-6,
+    loss: LossSpec | None = None,
 ) -> tuple[float, ...]:
+    loss = LossSpec() if loss is None else loss
     if not isfinite(epsilon) or not 0 < epsilon <= 0.1 or len(parameters) > 1024:
         raise Invalid("finite differences require a small model and a positive finite epsilon")
     values = list(parameters)
@@ -103,7 +117,11 @@ def finite_difference(
         values[index] = original - epsilon
         behind = score(spec, tuple(values), sample) - sample.target
         values[index] = original
-        gradient.append(0.5 * sample.weight * (ahead**2 - behind**2) / (2 * epsilon))
+        gradient.append(
+            sample.weight
+            * (_objective(loss, ahead)[0] - _objective(loss, behind)[0])
+            / (2 * epsilon)
+        )
     return tuple(gradient)
 
 
@@ -124,13 +142,14 @@ def reference_update(dataset: Dataset, state: TrainingState, window: Window) -> 
     active = sum(sample.weight > 0 for sample in rows)
     coverage = _stable_coverage(window)
     model = state.plan.model
+    model_loss = state.plan.loss
     if not weight:
         return Expected(
             TrainingState(state.run_id, state.plan, window.end, state.step, state.weight_seen,
                           state.parameters, state.velocity),
             len(rows), 0, 0.0, None, (0.0,) * model.parameter_count, coverage,
         )
-    examples = [sample_gradient(model, state.parameters, sample) for sample in rows]
+    examples = [sample_gradient(model, state.parameters, sample, model_loss) for sample in rows]
     gradient = tuple(fsum(column) / weight for column in zip(*(gradient for gradient, _ in examples), strict=True))
     loss = fsum(error for _, error in examples) / weight
     mu = state.plan.optimizer.momentum

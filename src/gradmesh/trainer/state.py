@@ -7,7 +7,7 @@ from typing import Any
 from ..codec import expect_digest, fields, integer, name, number, object_digest
 from ..data import Cursor, Dataset
 from ..errors import Invalid, MeshError
-from .model import ModelSpec
+from .model import LossSpec, ModelSpec
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +37,7 @@ class TrainingPlan:
     epochs: int
     window_size: int
     microbatch_size: int
+    loss: LossSpec = LossSpec()
 
     def __post_init__(self) -> None:
         expect_digest(self.dataset, "training dataset")
@@ -50,18 +51,27 @@ class TrainingPlan:
             raise Invalid("dataset identity or model width does not match this training plan")
 
     def to_json(self) -> dict[str, Any]:
-        return {
+        payload = {
             "dataset": self.dataset, "model": self.model.to_json(), "optimizer": self.optimizer.to_json(),
             "seed": self.seed, "epochs": self.epochs, "window_size": self.window_size,
             "microbatch_size": self.microbatch_size,
         }
+        # The historic squared objective is omitted so legacy v1 snapshots keep their exact bytes.
+        if self.loss.kind != "squared":
+            payload["loss"] = self.loss.to_json()
+        return payload
 
     @classmethod
     def from_json(cls, value: Any) -> "TrainingPlan":
-        raw = fields(value, ("dataset", "model", "optimizer", "seed", "epochs", "window_size", "microbatch_size"), "training plan")
+        raw = fields(
+            value,
+            ("dataset", "model", "optimizer", "seed", "epochs", "window_size", "microbatch_size"),
+            "training plan", ("loss",),
+        )
+        loss = LossSpec() if "loss" not in raw else LossSpec.from_json(raw["loss"])
         return cls(
             raw["dataset"], ModelSpec.from_json(raw["model"]), OptimizerSpec.from_json(raw["optimizer"]),
-            raw["seed"], raw["epochs"], raw["window_size"], raw["microbatch_size"],
+            raw["seed"], raw["epochs"], raw["window_size"], raw["microbatch_size"], loss,
         )
 
 

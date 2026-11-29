@@ -1,6 +1,6 @@
 # GradMesh
 
-GradMesh runs real weighted CPU training in a local process group on Linux with Python 3.12. It supports least-squares linear regression and a small tanh MLP with float64 parameters, SGD, and momentum. The coordinator assigns immutable sample tickets to worker processes. Workers compute forward and backward passes, send gradient buckets and a coverage seal, and wait for the round result or a group restart.
+GradMesh runs real weighted CPU training in a local process group on Linux with Python 3.12. It supports least-squares linear regression and a small tanh MLP with float64 parameters, SGD, and momentum. Both models accept an optional Huber objective. The coordinator assigns immutable sample tickets to worker processes. Workers compute forward and backward passes, send gradient buckets and a coverage seal, and wait for the round result or a group restart.
 
 ```sh
 python -m pip install .
@@ -15,6 +15,8 @@ Start a run with `--max-windows 1` to stop at a committed boundary. Repeat the c
 ## Training and failure semantics
 
 Each epoch orders the existing sample IDs by the SHA-256 digest of `[seed, epoch, sample_id]` serialized as compact UTF-8 JSON, breaking ties by ID. The resulting global windows and microbatches are independent of worker count. Each worker gets a contiguous rank-owned span, including an explicit empty span when needed. Weight is the declared nonnegative sample weight. A worker contributes weighted gradient and loss numerators. The coordinator divides each by the total positive sample weight once per window. A window with zero total weight commits a skipped receipt and advances the dataset cursor. The optimizer step, parameters, and velocity stay at the prior values.
+
+The `loss` section selects the per-sample objective. It defaults to the historic half-squared residual (`kind = "squared"`, no threshold). With `kind = "huber"` and a positive `threshold`, residuals at or below the threshold keep the squared term while larger residuals switch to a linear term; the two branches share the slope at the threshold, so the per-sample target derivative is continuous on both sides. Workers back-propagate that per-sample derivative and report the weighted objective before each window update. The global gradient and the receipt's `loss_before_update` are still normalized by the actual sample weight, and zero-weight windows still skip the optimizer entirely. The objective kind and threshold are part of the training plan, so changing either one against an existing workspace is a configuration conflict. Workspaces and fixtures written before this change carry no `loss` field: they reopen as squared loss and remain valid for resume and verification.
 
 Workers identify both their group epoch and incarnation. Round identity includes the run, attempt, target step, microbatch, and input state fingerprint, with buckets indexed by the immutable parameter layout. Exact duplicate frames count once. A conflicting duplicate ends the current attempt. The coordinator accepts a seal only if its sample coverage, cardinality, and weight match the authorized rank span.
 
