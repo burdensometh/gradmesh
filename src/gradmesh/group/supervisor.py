@@ -52,7 +52,7 @@ class GroupSupervisor:
     def __init__(
         self, dataset: Path, execution: Execution, reserve_epoch: Generation, *,
         clock: Clock = monotonic, hook: Hook = no_fault, frame_filter: FrameFilter = accept_frame,
-        startup_pause: StartupPause | None = None,
+        startup_pause: StartupPause | None = None, order_path: Path | None = None,
     ):
         self.dataset = dataset
         self.execution = execution
@@ -61,6 +61,7 @@ class GroupSupervisor:
         self.hook = hook
         self.frame_filter = frame_filter
         self.startup_pause = startup_pause
+        self.order_path = order_path
         self._context: BaseContext = get_context("spawn")
         self._workers: list[RankProcess] = []
         self._standby: deque[RankProcess] = deque()
@@ -87,7 +88,8 @@ class GroupSupervisor:
     def _spawn(self, member: Member) -> RankProcess:
         host, worker = socket.socketpair()
         process = self._context.Process(
-            target=worker_main, args=(worker, member, self.dataset, self.startup_pause),
+            target=worker_main,
+            args=(worker, member, self.dataset, self.startup_pause, self.order_path),
             name=f"gradmesh-{member.group_epoch}-{member.rank}", daemon=True,
         )
         try:

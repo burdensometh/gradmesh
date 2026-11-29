@@ -7,7 +7,7 @@ from typing import Any
 
 from ..checkpoint import Snapshot, SnapshotStore
 from ..codec import integer, name
-from ..data import Dataset, SampleTicket, ShardLedger, Window
+from ..data import Dataset, OrderSchedule, SampleTicket, ShardLedger, Window
 from ..errors import Corrupt, Invalid
 from ..trainer.layout import ParameterLayout
 from .precision import decimal_terms
@@ -105,7 +105,11 @@ class GradientExplainer:
         chosen.validate_parent(parent)
         state = parent.state
         state.plan.check_dataset(self.dataset)
-        window = reference_window(self.dataset, state.plan, state.cursor)
+        schedule = OrderSchedule(
+            self.dataset, seed=state.plan.seed, root=self.store.root,
+            run_id=state.run_id,
+        )
+        window = reference_window(self.dataset, state.plan, state.cursor, schedule=schedule)
         if (
             window is None or window.end != receipt.end or window.sample_count != receipt.count
             or _stable_coverage(window) != receipt.coverage_sha256

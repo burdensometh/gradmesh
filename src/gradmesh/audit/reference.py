@@ -7,15 +7,10 @@ from math import fsum, isfinite, tanh
 from typing import Any
 
 from ..checkpoint import Snapshot, SnapshotRef, SnapshotStore
-from ..data import Cursor, Dataset, Sample, SampleTicket, Window
+from ..data import Cursor, Dataset, OrderSchedule, Sample, SampleTicket, Window
 from ..errors import Corrupt, Invalid
 from ..trainer.model import ModelSpec
 from ..trainer.state import TrainingPlan, TrainingState
-
-
-def _order_key(seed: int, epoch: int, row: str) -> tuple[bytes, str]:
-    key = json.dumps([seed, epoch, row], separators=(",", ":"), ensure_ascii=False).encode()
-    return sha256(key).digest(), row
 
 
 def _stable_coverage(window: Window) -> str:
@@ -26,12 +21,15 @@ def _stable_coverage(window: Window) -> str:
     return sha256(json.dumps(data, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
-def reference_window(dataset: Dataset, plan: TrainingPlan, cursor: Cursor) -> Window | None:
+def reference_window(
+    dataset: Dataset, plan: TrainingPlan, cursor: Cursor, *, schedule: OrderSchedule | None = None,
+) -> Window | None:
     if cursor.epoch == plan.epochs and cursor.ordinal == 0:
         return None
     if cursor.epoch >= plan.epochs or cursor.ordinal >= dataset.identity.count:
         raise Corrupt("reference cursor is outside its training plan")
-    ids = sorted(dataset.records, key=lambda label: _order_key(plan.seed, cursor.epoch, label))
+    schedule = schedule if schedule is not None else OrderSchedule(dataset, seed=plan.seed)
+    ids = schedule.ids(cursor.epoch)
     end = min(len(ids), cursor.ordinal + plan.window_size)
     parts = tuple(
         tuple(SampleTicket(plan.dataset, cursor.epoch, index, ids[index])
@@ -169,12 +167,23 @@ class Difference:
 
 
 class ReferenceRunner:
-    def __init__(self, dataset: Dataset, *, atol: float = 1e-10, rtol: float = 1e-9):
+    def __init__(
+        self, dataset: Dataset, *, atol: float = 1e-10, rtol: float = 1e-9,
+        schedule: OrderSchedule | None = None,
+    ):
         if not all(isfinite(value) and value >= 0 for value in (atol, rtol)):
             raise Invalid("reference tolerances must be finite and nonnegative")
         self.dataset = dataset
         self.atol = atol
         self.rtol = rtol
+        self.schedule = schedule
+
+    def _schedule(self, plan: TrainingPlan, store: SnapshotStore, run_id: str) -> OrderSchedule:
+        if self.schedule is not None:
+            return self.schedule
+        # Default to the workspace's durable order plan, if one exists, so the
+        # independent reference resolves exactly the order the run committed.
+        return OrderSchedule(self.dataset, seed=plan.seed, root=store.root, run_id=run_id)
 
     def _approx(self, actual: float | None, expected: float | None) -> bool:
         if actual is None or expected is None:
@@ -198,12 +207,13 @@ class ReferenceRunner:
             raise Corrupt("genesis disappeared")
         state = previous.state
         state.plan.check_dataset(self.dataset)
+        schedule = self._schedule(state.plan, store, state.run_id)
         for mark in reversed(chain[:-1]):
             current = store.open(mark)
             if current is None:
                 raise Corrupt("intermediate snapshot disappeared")
             current.validate_parent(previous)
-            window = reference_window(self.dataset, state.plan, state.cursor)
+            window = reference_window(self.dataset, state.plan, state.cursor, schedule=schedule)
             if window is None:
                 return Difference(mark.generation, current.state.step, "window", None, None, None, current.state.cursor.to_json())
             expected = self._update(state, window)

@@ -12,7 +12,7 @@ from ..codec import fields
 from ..collective.messages import RoundResult, WorkAssignment
 from ..collective.protocol import Address, Member, Round
 from ..collective.wire import Frame, FrameCodec
-from ..data import Dataset, open_dataset
+from ..data import Dataset, OrderSchedule, open_dataset
 from ..data.plan import coverage
 from ..errors import MeshError, ProtocolError
 from ..trainer.model import Kernel
@@ -30,11 +30,15 @@ class PreparedState:
 
 
 class WorkerState:
-    def __init__(self, channel: FrameCodec, member: Member, dataset: Dataset, startup: StartupPause | None):
+    def __init__(
+        self, channel: FrameCodec, member: Member, dataset: Dataset, startup: StartupPause | None,
+        order_path: Path | None = None,
+    ):
         self.channel = channel
         self.member = member
         self.dataset = dataset
         self.startup = startup
+        self.order_path = order_path
         self.prepared: PreparedState | None = None
         self.ownership: WorkerOwnership | None = None
         self.handover: StateClaim | None = None
@@ -74,7 +78,9 @@ class WorkerState:
         if frame.kind == "prepare" and self.startup is not None:
             self.startup.wait_at_install(self.member)
         if self.ownership is None:
-            self.ownership = WorkerOwnership(self.dataset, self.member, state)
+            self.ownership = WorkerOwnership(
+                self.dataset, self.member, state, schedule=self._schedule(state),
+            )
         self.prepared = PreparedState(claim, state, Kernel(state.plan.model, state.parameters))
         self.handover = None
         self.last_round = None
@@ -138,6 +144,12 @@ class WorkerState:
         self.last_round = self.pending
         self.pending = None
 
+    def _schedule(self, state: TrainingState) -> OrderSchedule:
+        return OrderSchedule(
+            self.dataset, seed=state.plan.seed, root=self.order_path,
+            run_id=state.run_id,
+        )
+
     def _ownership(self) -> WorkerOwnership:
         if self.ownership is None:
             raise ProtocolError("worker must install a state before validating ownership")
@@ -192,11 +204,12 @@ class WorkerState:
 
 def worker_main(
     connection: socket.socket, member: Member, dataset_path: Path, startup: StartupPause | None = None,
+    order_path: Path | None = None,
 ) -> None:
     channel = FrameCodec(connection)
     try:
         dataset = open_dataset(dataset_path)
-        WorkerState(channel, member, dataset, startup).run()
+        WorkerState(channel, member, dataset, startup, order_path=order_path).run()
     except (EOFError, OSError):
         return
     except (MeshError, ArithmeticError, ValueError) as exc:

@@ -9,6 +9,7 @@ from ..codec import integer
 from ..errors import Invalid
 from ..trainer.state import TrainingPlan
 from .dataset import Dataset
+from .order import OrderSchedule
 from .plan import Cursor, Shard, ShardLedger, Window, WindowPlanner
 
 
@@ -80,10 +81,13 @@ class WindowView:
 
 
 class PlanPreview:
-    def __init__(self, dataset: Dataset, plan: TrainingPlan):
+    def __init__(
+        self, dataset: Dataset, plan: TrainingPlan, *, schedule: OrderSchedule | None = None,
+    ):
         plan.check_dataset(dataset)
         self.dataset = dataset
         self.plan = plan
+        self.schedule = schedule
 
     def _view(self, window: Window, counts: tuple[int, ...], sharder: ShardLedger) -> WindowView:
         plans = []
@@ -110,7 +114,7 @@ class PlanPreview:
         plan = self.plan
         planner = WindowPlanner(
             self.dataset, seed=plan.seed, epochs=plan.epochs,
-            window=plan.window_size, microbatch=plan.microbatch_size,
+            window=plan.window_size, microbatch=plan.microbatch_size, schedule=self.schedule,
         )
         ledger = ShardLedger(self.dataset)
         cursor = start

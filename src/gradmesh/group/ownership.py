@@ -5,7 +5,7 @@ from math import fsum, isclose
 
 from ..collective.messages import CollectiveValue, WorkAssignment
 from ..collective.protocol import Member
-from ..data import Dataset, SampleTicket, Window, WindowPlanner
+from ..data import Dataset, OrderSchedule, SampleTicket, Window, WindowPlanner
 from ..errors import ProtocolError
 from ..trainer.state import TrainingState
 
@@ -19,13 +19,16 @@ class ScheduleShape:
 class WorkerOwnership:
     """Rebuilds the shared v1 window without relying on incoming sample IDs."""
 
-    def __init__(self, dataset: Dataset, member: Member, initial: TrainingState):
+    def __init__(
+        self, dataset: Dataset, member: Member, initial: TrainingState, *,
+        schedule: OrderSchedule | None = None,
+    ):
         self.dataset = dataset
         self.member = member
         plan = initial.plan
         self.planner = WindowPlanner(
             dataset, seed=plan.seed, epochs=plan.epochs,
-            window=plan.window_size, microbatch=plan.microbatch_size,
+            window=plan.window_size, microbatch=plan.microbatch_size, schedule=schedule,
         )
         self._window = self.planner.plan(initial.cursor)
         self._microbatch = 0

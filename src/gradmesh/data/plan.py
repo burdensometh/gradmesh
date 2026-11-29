@@ -7,6 +7,7 @@ from typing import Any
 from ..codec import expect_digest, fields, integer, name, object_digest
 from ..errors import Invalid
 from .dataset import Dataset
+from .order import OrderSchedule
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -74,12 +75,16 @@ class Window:
 
 
 class WindowPlanner:
-    def __init__(self, dataset: Dataset, *, seed: int, epochs: int, window: int, microbatch: int):
+    def __init__(
+        self, dataset: Dataset, *, seed: int, epochs: int, window: int, microbatch: int,
+        schedule: OrderSchedule | None = None,
+    ):
         self.dataset = dataset
         self.seed = integer(seed, "shuffle seed")
         self.epochs = integer(epochs, "epoch count", 1, 1_000_000)
         self.window = integer(window, "window size", 1, 8192)
         self.microbatch = integer(microbatch, "microbatch size", 1, self.window)
+        self.schedule = schedule if schedule is not None else OrderSchedule(dataset, seed=self.seed)
         self._epoch = -1
         self._ids: tuple[str, ...] = ()
         self._identity = dataset.identity.fingerprint
@@ -91,10 +96,7 @@ class WindowPlanner:
         if cursor.epoch >= self.epochs or cursor.ordinal >= count:
             raise Invalid("cursor is outside the training plan")
         if self._epoch != cursor.epoch:
-            self._ids = tuple(sorted(
-                self.dataset.records,
-                key=lambda key: (object_digest([self.seed, cursor.epoch, key]), key),
-            ))
+            self._ids = self.schedule.ids(cursor.epoch)
             self._epoch = cursor.epoch
         stop = min(cursor.ordinal + self.window, count)
         end = Cursor(cursor.epoch + 1, 0) if stop == count else Cursor(cursor.epoch, stop)

@@ -6,7 +6,7 @@ from typing import Any
 
 from ..checkpoint import SnapshotStore
 from ..codec import integer
-from ..data import Cursor, Dataset
+from ..data import Cursor, Dataset, OrderSchedule
 from ..errors import Corrupt, Invalid
 from .reference import _stable_coverage, reference_window
 
@@ -64,6 +64,10 @@ class CoverageAudit:
             raise Corrupt("coverage audit has no genesis")
         plan = genesis.state.plan
         plan.check_dataset(self.dataset)
+        schedule = OrderSchedule(
+            self.dataset, seed=plan.seed, root=self.store.root,
+            run_id=genesis.state.run_id,
+        )
         position = genesis.state.cursor
         epoch_views: dict[int, EpochCoverage] = {}
         issues: list[CoverageIssue] = []
@@ -83,7 +87,7 @@ class CoverageAudit:
             if snapshot is None or snapshot.receipt is None:
                 raise Corrupt("visible generation has no coverage receipt")
             record = snapshot.receipt
-            expected = reference_window(self.dataset, plan, position)
+            expected = reference_window(self.dataset, plan, position, schedule=schedule)
             if expected is None:
                 compare(selected.generation, "after_final_epoch", record.start.to_json(), None)
                 break

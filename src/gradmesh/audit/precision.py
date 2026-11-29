@@ -4,7 +4,7 @@ from decimal import Decimal, DecimalException, localcontext
 from typing import TypeAlias
 
 from ..codec import integer
-from ..data import Dataset, Sample, Window
+from ..data import Dataset, OrderSchedule, Sample, Window
 from ..errors import Invalid, MeshError
 from ..trainer.model import ModelSpec
 from ..trainer.state import TrainingState
@@ -81,8 +81,11 @@ def decimal_terms(spec: ModelSpec, parameters: DVector, sample: Sample) -> tuple
 class PrecisionReference(ReferenceRunner):
     """Uses Decimal throughout one step, rounding only the resulting float64 state."""
 
-    def __init__(self, dataset: Dataset, *, precision: int = 64, atol: float = 1e-10, rtol: float = 1e-9):
-        super().__init__(dataset, atol=atol, rtol=rtol)
+    def __init__(
+        self, dataset: Dataset, *, precision: int = 64, atol: float = 1e-10, rtol: float = 1e-9,
+        schedule: OrderSchedule | None = None,
+    ):
+        super().__init__(dataset, atol=atol, rtol=rtol, schedule=schedule)
         self.precision = integer(precision, "reference precision", 24, 200)
 
     def _update(self, state: TrainingState, window: Window) -> Expected:

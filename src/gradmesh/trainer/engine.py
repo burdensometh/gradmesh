@@ -10,7 +10,10 @@ from ..audit.journal import EventJournal
 from ..checkpoint import CommitPhase, Snapshot, SnapshotStore
 from ..codec import integer, name
 from ..config import Config, Execution
-from ..data import Dataset, Window, WindowPlanner, open_dataset
+from ..data import Dataset, OrderSchedule, Window, WindowPlanner, open_dataset
+from ..data.order import (
+    APPEARANCE_RULE, ORDER_FILE, initial_order_plan, read_order_plan, write_order_plan,
+)
 from ..errors import Conflict, Corrupt, Invalid, ProtocolError, WorkerLost
 from ..group.control import StartupPause
 from ..group.faults import Boundary, BoundaryEvent, FrameFilter, Hook, accept_frame, no_fault
@@ -105,18 +108,39 @@ class Trainer:
         with self.store.writer():
             snapshot = self._prepare(dataset, run_id, verify=verify)
             plan = snapshot.state.plan
+            schedule = self._schedule(dataset, snapshot)
             planner = WindowPlanner(
                 dataset, seed=plan.seed, epochs=plan.epochs,
-                window=plan.window_size, microbatch=plan.microbatch_size,
+                window=plan.window_size, microbatch=plan.microbatch_size, schedule=schedule,
             )
             name = snapshot.state.run_id
             with EventJournal(self.store.root, name) as events, GroupSupervisor(
                 self.dataset_path, self.execution, lambda: self.store.reserve_group_epoch(name),
                 clock=self.clock, hook=self.hook, frame_filter=self.frame_filter,
                 startup_pause=self.startup_pause,
+                order_path=self.store.root if schedule.plan is not None else None,
             ) as group:
                 report = self._train(dataset, snapshot, planner, group, events, max_windows, begin)
         return report
+
+    def _schedule(self, dataset: Dataset, snapshot: Snapshot) -> OrderSchedule:
+        """Load the durable order plan, if any, and bind it to this run."""
+        stored = read_order_plan(self.store.root)
+        requested = None if self.config is None else self.config.order_rule
+        if stored is None:
+            if requested == APPEARANCE_RULE:
+                raise Conflict(
+                    "workspace has no explicit order plan; run 'gradmesh order --dataset ... migrate' first",
+                )
+            return OrderSchedule(dataset, seed=snapshot.state.plan.seed, run_id=snapshot.state.run_id)
+        stored.validate(dataset)
+        stored.check_binding(dataset, run_id=snapshot.state.run_id, seed=snapshot.state.plan.seed)
+        if requested is not None and requested != stored.rule:
+            raise Conflict("workspace order rule differs from the requested configuration")
+        return OrderSchedule(
+            dataset, seed=snapshot.state.plan.seed, plan=stored,
+            root=self.store.root, run_id=snapshot.state.run_id,
+        )
 
     def _prepare(self, dataset: Dataset, run_id: str | None, *, verify: bool) -> Snapshot:
         current = self.store.open()
@@ -125,6 +149,9 @@ class Trainer:
                 raise Invalid("verified resume requires a committed workspace")
             policy = self.config or Config()
             state = TrainingState.initial(run_id or "run-" + uuid4().hex, policy.plan(dataset))
+            # Persist the order plan before HEAD becomes visible.  An exit in
+            # between leaves no workspace; a retry rebuilds both deterministically.
+            self._install_initial_order(dataset, state, policy)
             return self.store.publish(state, parent=None, receipt=None)
         current.state.plan.check_dataset(dataset)
         if self.config is not None and self.config.plan(dataset) != current.state.plan:
@@ -139,10 +166,27 @@ class Trainer:
         if verify:
             from ..audit.reference import ReferenceRunner
 
-            difference = ReferenceRunner(dataset).compare(self.store, head=current.ref)
+            schedule = self._schedule(dataset, current)
+            difference = ReferenceRunner(dataset, schedule=schedule).compare(self.store, head=current.ref)
             if difference is not None:
                 raise Corrupt(f"reference mismatch: {difference}")
         return current
+
+    def _install_initial_order(self, dataset: Dataset, state: TrainingState, policy: Config) -> None:
+        """For a fresh run, persist the configured order when non-legacy.
+
+        A crash between this write and HEAD publication leaves an orphan plan.
+        Rewriting (or clearing) it on the retry keeps a failed first attempt from
+        pinning an order the eventual run did not choose.
+        """
+        if policy.order_rule != APPEARANCE_RULE:
+            (self.store.root / ORDER_FILE).unlink(missing_ok=True)
+            return
+        plan = initial_order_plan(
+            run_id=state.run_id, dataset=dataset, seed=state.plan.seed,
+            epochs=state.plan.epochs, rule=policy.order_rule,
+        )
+        write_order_plan(self.store.root, plan)
 
     def _train(
         self, data: Dataset, snapshot: Snapshot, planner: WindowPlanner, group: GroupSupervisor,

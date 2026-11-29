@@ -5,11 +5,14 @@ from pathlib import Path
 import tomllib
 from typing import Any
 
-from .codec import fields, integer, limited_read, number
-from .data import Dataset
+from .codec import fields, integer, limited_read, name, number
+from .data.dataset import Dataset
+from .data.order import APPEARANCE_RULE, LEGACY_RULE
 from .errors import Invalid
 from .trainer.model import ModelSpec
 from .trainer.state import OptimizerSpec, TrainingPlan
+
+CONFIG_ORDER_RULES = (LEGACY_RULE, APPEARANCE_RULE)
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,14 +52,26 @@ class Config:
     epochs: int = 2
     window_size: int = 8
     microbatch_size: int = 3
+    order_rule: str | None = None
     optimizer: OptimizerSpec = OptimizerSpec()
     execution: Execution = Execution()
+
+    def __post_init__(self) -> None:
+        if self.order_rule is not None:
+            name(self.order_rule, "order rule")
+            if self.order_rule not in CONFIG_ORDER_RULES:
+                raise Invalid(f"unknown order rule {self.order_rule}")
 
     def plan(self, data: Dataset) -> TrainingPlan:
         return TrainingPlan(
             data.identity.fingerprint, ModelSpec(self.kind, data.identity.width, self.hidden), self.optimizer,
             self.seed, self.epochs, self.window_size, self.microbatch_size,
         )
+
+    def with_order_rule(self, rule: str) -> "Config":
+        from dataclasses import replace
+
+        return replace(self, order_rule=rule)
 
     @classmethod
     def load(cls, path: Path) -> "Config":
@@ -67,7 +82,7 @@ class Config:
         config = fields(raw, (), "configuration", ("training", "optimizer", "execution"))
         training = fields(
             config.get("training", {}), (), "training",
-            ("kind", "hidden", "seed", "epochs", "window_size", "microbatch_size"),
+            ("kind", "hidden", "seed", "epochs", "window_size", "microbatch_size", "order_rule"),
         )
         optimizer = fields(config.get("optimizer", {}), (), "optimizer", ("learning_rate", "momentum"))
         defaults = OptimizerSpec()

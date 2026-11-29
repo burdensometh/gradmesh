@@ -11,6 +11,7 @@ from ..codec import (
     integer, limited_read, name, write_new,
 )
 from ..errors import Conflict, Corrupt, Invalid
+from ..data.order import OrderPlan, read_order_plan, write_order_plan
 from .format import MAX_STATE_BYTES, META, RECEIPT, STATE, Snapshot, SnapshotRef
 from .store import SnapshotStore
 
@@ -24,6 +25,7 @@ class PortableIndex:
     head: SnapshotRef
     group_floor: int
     object_count: int
+    order: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         name(self.run_id, "export run ID")
@@ -32,11 +34,15 @@ class PortableIndex:
         integer(self.object_count, "export object count", 1)
         if self.object_count != self.head.generation + 1:
             raise Invalid("checkpoint object count disagrees with head generation")
+        if self.order is not None:
+            plan = OrderPlan.from_v1(self.order)
+            if plan.run_id != self.run_id or plan.dataset != self.dataset:
+                raise Invalid("exported order plan belongs to a different run or dataset")
 
     def to_v1(self) -> dict[str, Any]:
         return {
             "version": 1, "run_id": self.run_id, "dataset": self.dataset, "head": self.head.to_json(),
-            "group_floor": self.group_floor, "object_count": self.object_count,
+            "group_floor": self.group_floor, "object_count": self.object_count, "order": self.order,
         }
 
     @classmethod
@@ -45,12 +51,15 @@ class PortableIndex:
             raw = fields(
                 decode(limited_read(root / PACKAGE, 65_536)),
                 ("version", "run_id", "dataset", "head", "group_floor", "object_count"),
-                "portable checkpoint index",
+                "portable checkpoint index", ("order",),
             )
             integer(raw["version"], "portable version", 1, 1)
+            order = raw.get("order")
+            if order is not None and not isinstance(order, dict):
+                raise Invalid("portable order plan must be an object")
             return cls(
                 raw["run_id"], raw["dataset"], SnapshotRef.from_json(raw["head"]),
-                raw["group_floor"], raw["object_count"],
+                raw["group_floor"], raw["object_count"], order,
             )
         except (OSError, Invalid) as exc:
             raise Corrupt(f"cannot read portable checkpoint index: {exc}") from exc
@@ -113,7 +122,9 @@ def export_checkpoint(
         raise Corrupt("export head is missing")
     run_id = initial.state.run_id
     floor = source.group_epoch(run_id)
-    index = PortableIndex(run_id, initial.state.plan.dataset, ref, floor, ref.generation + 1)
+    order = read_order_plan(source.root)
+    order_v1 = None if order is None else order.to_v1()
+    index = PortableIndex(run_id, initial.state.plan.dataset, ref, floor, ref.generation + 1, order_v1)
     destination.parent.mkdir(parents=True, exist_ok=True)
     staged = Path(mkdtemp(prefix=".checkpoint-export-", dir=destination.parent))
     try:
@@ -146,6 +157,10 @@ def check_export(source: Path, *, required_dataset: str | None = None) -> Portab
             raise Corrupt("export counters precede a committed worker group")
     if count != index.object_count:
         raise Corrupt("portable checkpoint does not contain its complete lineage")
+    if index.order is not None:
+        plan = OrderPlan.from_v1(index.order)
+        if plan.run_id != index.run_id or plan.dataset != index.dataset:
+            raise Corrupt("exported order plan disagrees with the portable index")
     return index
 
 
@@ -164,6 +179,13 @@ def import_checkpoint(
         for snapshot in archive.list(index.head):
             _copy_object(archive, destination, snapshot)
         destination.ensure_group_floor(index.run_id, index.group_floor)
+        if index.order is not None:
+            existing_order = read_order_plan(destination.root)
+            plan = OrderPlan.from_v1(index.order)
+            if existing_order is None:
+                write_order_plan(destination.root, plan)
+            elif existing_order != plan:
+                raise Conflict("target already has a different order plan")
         if existing is None:
             atomic_write(destination.head_path, encoded({"version": 1, "snapshot": index.head.to_json()}))
     return index

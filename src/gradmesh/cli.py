@@ -21,6 +21,9 @@ from .codec import canonical, decode, fields, integer, limited_read
 from .config import Config
 from .data import Cursor, Sample, open_dataset, write_dataset
 from .data.dataset import MAX_DATASET_BYTES, MAX_ROWS, MAX_WIDTH
+from .data.order import (
+    APPEARANCE_RULE, LEGACY_RULE, migrate_order, propose_order_migration, read_order_plan,
+)
 from .data.preview import PlanPreview
 from .errors import MeshError
 from .trainer.engine import Trainer
@@ -32,6 +35,8 @@ def show(document: Any) -> None:
 
 def _run(args: argparse.Namespace) -> int:
     config = Config.load(args.config) if args.config is not None else None
+    if args.order_rule is not None:
+        config = (config or Config()).with_order_rule(args.order_rule)
     trainer = Trainer(args.workspace, args.dataset, config)
     if args.verified:
         if args.run_id is not None:
@@ -40,6 +45,23 @@ def _run(args: argparse.Namespace) -> int:
     else:
         result = trainer.run(max_windows=args.max_windows, run_id=args.run_id)
     show(result.to_json())
+    return 0
+
+
+def _order(args: argparse.Namespace) -> int:
+    store = SnapshotStore(args.workspace)
+    dataset = open_dataset(args.dataset)
+    if args.action == "show":
+        plan = read_order_plan(store.root)
+        show({"order": None if plan is None else plan.to_v1()})
+        return 0
+    rule = args.rule or APPEARANCE_RULE
+    if args.action == "propose":
+        proposal = propose_order_migration(store, dataset, rule=rule)
+        show(proposal.to_json())
+        return 0
+    proposal = migrate_order(store, dataset, rule=rule)
+    show(proposal.to_json())
     return 0
 
 
@@ -78,8 +100,9 @@ def _verify(args: argparse.Namespace) -> int:
     store = SnapshotStore(args.workspace)
     head = store.head()
     settings = {"atol": args.absolute_tolerance, "rtol": args.relative_tolerance}
-    reference = ReferenceRunner(dataset, **settings) if args.precision is None else PrecisionReference(
-        dataset, precision=args.precision, **settings,
+    reference = (
+        ReferenceRunner(dataset, **settings) if args.precision is None
+        else PrecisionReference(dataset, precision=args.precision, **settings)
     )
     diff = reference.compare(store, head=head)
     show({
@@ -200,6 +223,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--config", type=Path)
     run.add_argument("--max-windows", type=int)
     run.add_argument("--run-id")
+    run.add_argument("--order-rule", choices=(LEGACY_RULE, APPEARANCE_RULE))
     run.add_argument("--verified", action="store_true", help="require an equivalent existing checkpoint chain")
     inspect = _workspace(_action(sub, "inspect", "read an existing committed checkpoint", _inspect))
     inspect.add_argument("--generation", type=int)
@@ -245,6 +269,13 @@ def _parser() -> argparse.ArgumentParser:
     make = mode.add_parser("write")
     make.add_argument("path", type=Path)
     make.add_argument("input", type=Path)
+    order = _workspace(_action(sub, "order", "inspect or migrate the persisted epoch order plan", _order))
+    order.add_argument("--dataset", type=Path, required=True)
+    order.add_argument("--rule", choices=(APPEARANCE_RULE,))
+    order_actions = order.add_subparsers(dest="action", required=True)
+    order_actions.add_parser("show")
+    order_actions.add_parser("propose")
+    order_actions.add_parser("migrate")
     checkpoints = _action(sub, "checkpoint", "transfer a v1 committed snapshot lineage", _checkpoint)
     actions = checkpoints.add_subparsers(dest="action", required=True)
     exporter = _workspace(actions.add_parser("export"))
