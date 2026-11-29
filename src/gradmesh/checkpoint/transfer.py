@@ -11,7 +11,9 @@ from ..codec import (
     integer, limited_read, name, write_new,
 )
 from ..errors import Conflict, Corrupt, Invalid
-from .format import MAX_STATE_BYTES, META, RECEIPT, STATE, Snapshot, SnapshotRef
+from .format import (
+    MAX_STATE_BYTES, META, RECEIPT, STATE, STATE_FILES, Snapshot, SnapshotRef,
+)
 from .store import SnapshotStore
 
 PACKAGE = "checkpoint-export.v1.json"
@@ -57,29 +59,34 @@ class PortableIndex:
 
 
 def _copy_object(source: SnapshotStore, target: SnapshotStore, snapshot: Snapshot) -> None:
-    directory = target.objects / snapshot.ref.digest
-    if directory.exists():
+    if (target.objects / snapshot.ref.digest).exists():
         known = target.open(snapshot.ref)
-        if known != snapshot:
+        if known is None or not known.same_commit(snapshot):
             raise Corrupt(f"different object already exists at {snapshot.ref.digest}")
         return
     target.objects.mkdir(parents=True, exist_ok=True)
     scratch = Path(mkdtemp(prefix=".transfer-", dir=target.objects))
-    expected = {META: snapshot.ref.digest, STATE: snapshot.manifest.state_digest}
-    if snapshot.manifest.receipt_digest is not None:
-        expected[RECEIPT] = snapshot.manifest.receipt_digest
+    origin = source.objects / snapshot.ref.digest
     try:
-        for filename, checksum in expected.items():
-            original = source.objects / snapshot.ref.digest / filename
-            size = 65_536 if filename == META else MAX_STATE_BYTES
-            raw = limited_read(original, size)
-            if digest(raw) != checksum:
-                raise Corrupt(f"source changed while copying {filename}")
+        # Copy every state representation the source actually stores, in
+        # canonical order. A reader accepts either form, so an archive may mix
+        # both and need not carry a v1 duplicate of a binary object.
+        files = [META, *[name for name in STATE_FILES if (origin / name).is_file()]]
+        if snapshot.manifest.receipt_digest is not None:
+            files.append(RECEIPT)
+        for filename in files:
+            raw = limited_read(origin / filename, 65_536 if filename == META else MAX_STATE_BYTES)
+            if filename == META and digest(raw) != snapshot.ref.digest:
+                raise Corrupt("source changed while copying snapshot metadata")
+            if filename == STATE and digest(raw) != snapshot.manifest.state_digest:
+                raise Corrupt("source changed while copying optimizer state")
+            # A binary state is bound by its own signature and checked on open.
             write_new(scratch / filename, raw)
         fsync_directory(scratch)
-        scratch.rename(directory)
+        scratch.rename(target.objects / snapshot.ref.digest)
         fsync_directory(target.objects)
-        if target.open(snapshot.ref) != snapshot:
+        copied = target.open(snapshot.ref)
+        if copied is None or not copied.same_commit(snapshot):
             raise Corrupt(f"transferred copy differs from source object {snapshot.ref.digest}")
     finally:
         if scratch.exists():

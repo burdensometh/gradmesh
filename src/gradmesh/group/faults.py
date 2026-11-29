@@ -17,6 +17,7 @@ class Boundary(StrEnum):
     WINDOW_PREPARED = "window_prepared"
     SNAPSHOT_STAGED = "snapshot_staged"
     HEAD_PUBLISHED = "head_published"
+    CONVERSION_STAGED = "conversion_staged"
 
 
 @dataclass(frozen=True, slots=True)

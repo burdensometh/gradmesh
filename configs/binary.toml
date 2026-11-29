@@ -1,0 +1,18 @@
+[training]
+kind = "linear"
+seed = 7
+epochs = 2
+window_size = 6
+microbatch_size = 2
+
+[optimizer]
+learning_rate = 0.05
+momentum = 0.8
+
+[storage]
+state_format = "binary-v2"
+
+[execution]
+workers = 2
+min_workers = 2
+bucket_size = 4

@@ -8,6 +8,7 @@ from typing import Any
 from .codec import fields, integer, limited_read, number
 from .data import Dataset
 from .errors import Invalid
+from .formats import STATE_FORMAT_V1, normalize_state_format
 from .trainer.model import ModelSpec
 from .trainer.state import OptimizerSpec, TrainingPlan
 
@@ -51,6 +52,10 @@ class Config:
     microbatch_size: int = 3
     optimizer: OptimizerSpec = OptimizerSpec()
     execution: Execution = Execution()
+    state_format: str = STATE_FORMAT_V1
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "state_format", normalize_state_format(self.state_format))
 
     def plan(self, data: Dataset) -> TrainingPlan:
         return TrainingPlan(
@@ -64,7 +69,7 @@ class Config:
             raw = tomllib.loads(limited_read(path, 65_536).decode("utf-8"))
         except (UnicodeError, tomllib.TOMLDecodeError) as exc:
             raise Invalid(f"invalid TOML config: {exc}") from exc
-        config = fields(raw, (), "configuration", ("training", "optimizer", "execution"))
+        config = fields(raw, (), "configuration", ("training", "optimizer", "execution", "storage"))
         training = fields(
             config.get("training", {}), (), "training",
             ("kind", "hidden", "seed", "epochs", "window_size", "microbatch_size"),
@@ -76,4 +81,11 @@ class Config:
             number(optimizer.get("momentum", defaults.momentum), "momentum"),
         )
         execution = Execution.from_config(config.get("execution", {}))
-        return cls(**training, optimizer=policy, execution=execution)
+        storage = fields(config.get("storage", {}), (), "storage", ("state_format",))
+        state_format = storage.get("state_format", STATE_FORMAT_V1)
+        if not isinstance(state_format, str):
+            raise Invalid("storage state_format must be a string")
+        return cls(
+            **training, optimizer=policy, execution=execution,
+            state_format=normalize_state_format(state_format),
+        )

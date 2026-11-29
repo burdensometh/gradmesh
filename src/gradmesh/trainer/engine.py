@@ -12,6 +12,7 @@ from ..codec import integer, name
 from ..config import Config, Execution
 from ..data import Dataset, Window, WindowPlanner, open_dataset
 from ..errors import Conflict, Corrupt, Invalid, ProtocolError, WorkerLost
+from ..formats import STATE_FORMAT_V1, normalize_state_format
 from ..group.control import StartupPause
 from ..group.faults import Boundary, BoundaryEvent, FrameFilter, Hook, accept_frame, no_fault
 from ..group.supervisor import GroupSupervisor
@@ -80,11 +81,18 @@ class Trainer:
         clock: Callable[[], float] = monotonic,
         attempt_factory: Callable[[], str] = _new_attempt,
         startup_pause: StartupPause | None = None,
+        state_format: str | None = None,
     ):
         self.store = SnapshotStore(workspace)
         self.dataset_path = dataset.resolve()
         self.config = config
         self.execution = execution or (config.execution if config is not None else Execution())
+        if state_format is not None:
+            self.state_format = normalize_state_format(state_format)
+        elif config is not None:
+            self.state_format = config.state_format
+        else:
+            self.state_format = STATE_FORMAT_V1
         self.hook = hook
         self.frame_filter = frame_filter
         self.clock = clock
@@ -125,7 +133,9 @@ class Trainer:
                 raise Invalid("verified resume requires a committed workspace")
             policy = self.config or Config()
             state = TrainingState.initial(run_id or "run-" + uuid4().hex, policy.plan(dataset))
-            return self.store.publish(state, parent=None, receipt=None)
+            return self.store.publish(
+                state, parent=None, receipt=None, state_format=self.state_format,
+            )
         current.state.plan.check_dataset(dataset)
         if self.config is not None and self.config.plan(dataset) != current.state.plan:
             raise Conflict("workspace training semantics differ from the requested configuration")
@@ -195,6 +205,7 @@ class Trainer:
                 current = self.store.publish(
                     proposal.state, parent=parent, receipt=proposal.receipt,
                     hook=lambda phase, snap: self._commit_hook(phase, snap, group),
+                    state_format=self.state_format,
                 )
                 self._record_proposal(events, proposal, current, started)
                 group.commit(current)

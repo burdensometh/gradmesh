@@ -1,14 +1,26 @@
-"""The committed v1 checkpoint, including optimizer state and step receipt."""
+"""The committed v1 checkpoint, including optimizer state and step receipt.
 
-from dataclasses import dataclass
+The snapshot manifest, ``HEAD``, and every recorded digest are unchanged by the
+optional binary state representation. ``Manifest.state_digest`` is always the
+SHA-256 of the canonical v1 state document; the binary file declares that same
+digest in its header, so an object keeps its identifier whichever state file it
+stores. A snapshot directory may contain either supported state file, and a
+reader falls back from an unavailable binary payload to the v1 document.
+"""
+
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..codec import digest, encoded, expect_digest, fields, integer, name, number, object_digest
 from ..data import Cursor
 from ..errors import Corrupt, Invalid
+from ..formats import STATE_FORMAT_BINARY, STATE_FORMAT_V1, normalize_state_format
 from ..trainer.state import TrainingState
+from .binary import encode_state
 
 STATE = "state.v1.json"
+BINARY_STATE = "state.v2.bin"
+STATE_FILES = (STATE, BINARY_STATE)
 META = "snapshot.v1.json"
 RECEIPT = "receipt.v1.json"
 MAX_STATE_BYTES = 8 * 1024 * 1024
@@ -148,6 +160,11 @@ class Snapshot:
     manifest: Manifest
     state: TrainingState
     receipt: Receipt | None
+    # The representation is not part of a commit's identity: two snapshots that
+    # agree on ref, manifest, state, and receipt are the same commit even when
+    # one stores a binary state and the other a v1 document.
+    state_format: str = field(default=STATE_FORMAT_V1, compare=False)
+    state_available: tuple[str, ...] = field(default=(STATE,), compare=False)
 
     def validate(self) -> None:
         if self.ref.generation != self.manifest.generation:
@@ -165,6 +182,27 @@ class Snapshot:
             or len(receipt.gradient) != len(self.state.parameters)
         ):
             raise Corrupt("receipt does not agree with its optimizer state")
+
+    @property
+    def state_digest(self) -> str:
+        """Canonical v1 state digest, independent of the stored representation."""
+        return digest(encoded(self.state.to_v1()))
+
+    @property
+    def binary_available(self) -> bool:
+        return BINARY_STATE in self.state_available
+
+    @property
+    def v1_available(self) -> bool:
+        return STATE in self.state_available
+
+    def same_commit(self, other: "Snapshot") -> bool:
+        """Whether two snapshots are the same commit regardless of representation."""
+        return (
+            isinstance(other, Snapshot)
+            and self.ref == other.ref and self.manifest == other.manifest
+            and self.state == other.state and self.receipt == other.receipt
+        )
 
     def validate_parent(self, parent: "Snapshot") -> None:
         receipt = self.receipt
@@ -187,23 +225,37 @@ class SnapshotCodecV1:
     @staticmethod
     def encode(
         state: TrainingState, parent: SnapshotRef | None, receipt: Receipt | None,
+        *, state_format: str = STATE_FORMAT_V1,
     ) -> tuple[Snapshot, dict[str, bytes]]:
+        state_format = normalize_state_format(state_format)
         state_bytes = encoded(state.to_v1())
         receipt_bytes = None if receipt is None else encoded(receipt.to_v1())
         if len(state_bytes) > MAX_STATE_BYTES or (receipt_bytes and len(receipt_bytes) > MAX_STATE_BYTES):
             raise Invalid("checkpoint is larger than the v1 limit")
         generation = 0 if parent is None else parent.generation + 1
+        # The manifest always binds the canonical v1 digest. The binary state
+        # declares the same digest, so either representation is interchangeable.
         manifest = Manifest(
             generation, parent, digest(state_bytes), None if receipt_bytes is None else digest(receipt_bytes),
         )
         metadata = encoded(manifest.to_v1())
         ref = SnapshotRef(generation, digest(metadata))
-        snapshot = Snapshot(ref, manifest, state, receipt)
-        snapshot.validate()
-        data = {META: metadata, STATE: state_bytes}
+        files: dict[str, bytes] = {META: metadata}
+        available: tuple[str, ...]
+        if state_format == STATE_FORMAT_BINARY:
+            binary = encode_state(state)
+            if len(binary) > MAX_STATE_BYTES:
+                raise Invalid("binary checkpoint is larger than the v1 limit")
+            files[BINARY_STATE] = binary
+            available = (BINARY_STATE,)
+        else:
+            files[STATE] = state_bytes
+            available = (STATE,)
         if receipt_bytes is not None:
-            data[RECEIPT] = receipt_bytes
-        return snapshot, data
+            files[RECEIPT] = receipt_bytes
+        snapshot = Snapshot(ref, manifest, state, receipt, state_format, available)
+        snapshot.validate()
+        return snapshot, files
 
     @staticmethod
     def verify_metadata(ref: SnapshotRef, raw: bytes, decoded: Any) -> Manifest:

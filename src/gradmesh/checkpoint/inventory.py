@@ -6,7 +6,8 @@ from typing import Any
 
 from ..codec import expect_digest
 from ..errors import Corrupt, Invalid
-from .format import META, RECEIPT, STATE, SnapshotRef
+from ..formats import STATE_FORMAT_BINARY, STATE_FORMAT_V1
+from .format import BINARY_STATE, META, RECEIPT, STATE_FILES, SnapshotRef
 from .store import SnapshotStore
 
 MAX_EXAMPLES = 40
@@ -35,6 +36,8 @@ class Inventory:
     latest_group: int = 0
     head: SnapshotRef | None = None
     errors: int = 0
+    v1_snapshots: int = 0
+    binary_snapshots: int = 0
     issues: list[InventoryIssue] = field(default_factory=list)
     orphans: list[str] = field(default_factory=list)
     staged: list[str] = field(default_factory=list)
@@ -52,6 +55,9 @@ class Inventory:
         return {
             "consistent": self.consistent, "head": None if self.head is None else self.head.to_json(),
             "visible_snapshots": self.visible, "applied": self.applied, "skipped": self.skipped,
+            "state_formats": {
+                STATE_FORMAT_V1: self.v1_snapshots, STATE_FORMAT_BINARY: self.binary_snapshots,
+            },
             "expected_group_floor": self.latest_group, "group_floor": self.group_floor,
             "object_count": self.object_count, "unreachable_objects": self.unreachable,
             "staging_directories": self.incomplete, "logical_bytes": self.total_bytes,
@@ -61,7 +67,7 @@ class Inventory:
 
 
 def _directory_size(path: Path, inventory: Inventory) -> None:
-    for filename in (STATE, META, RECEIPT):
+    for filename in (META, RECEIPT, *STATE_FILES):
         entry = path / filename
         try:
             if entry.is_file():
@@ -107,6 +113,10 @@ def take_inventory(store: SnapshotStore) -> Inventory:
             for snapshot in store.list(inventory.head):
                 visible.add(snapshot.ref.digest)
                 inventory.visible += 1
+                if BINARY_STATE in snapshot.state_available:
+                    inventory.binary_snapshots += 1
+                else:
+                    inventory.v1_snapshots += 1
                 run_id = snapshot.state.run_id
                 receipt = snapshot.receipt
                 if receipt is None:

@@ -14,7 +14,7 @@ from .audit.profile import TrainingProfile
 from .audit.precision import PrecisionReference
 from .audit.receipt import ReceiptReader
 from .audit.reference import ReferenceRunner
-from .checkpoint import SnapshotStore
+from .checkpoint import SnapshotRef, SnapshotStore
 from .checkpoint.inventory import take_inventory
 from .checkpoint.transfer import check_export, export_checkpoint, import_checkpoint
 from .codec import canonical, decode, fields, integer, limited_read
@@ -23,6 +23,7 @@ from .data import Cursor, Sample, open_dataset, write_dataset
 from .data.dataset import MAX_DATASET_BYTES, MAX_ROWS, MAX_WIDTH
 from .data.preview import PlanPreview
 from .errors import MeshError
+from .formats import normalize_state_format
 from .trainer.engine import Trainer
 
 
@@ -32,7 +33,8 @@ def show(document: Any) -> None:
 
 def _run(args: argparse.Namespace) -> int:
     config = Config.load(args.config) if args.config is not None else None
-    trainer = Trainer(args.workspace, args.dataset, config)
+    state_format = None if args.state_format is None else normalize_state_format(args.state_format)
+    trainer = Trainer(args.workspace, args.dataset, config, state_format=state_format)
     if args.verified:
         if args.run_id is not None:
             raise MeshError("verified resume reuses the committed run identity")
@@ -51,6 +53,39 @@ def _inspect(args: argparse.Namespace) -> int:
         row = reader.at(generation=args.generation, step=args.step)
         show(reader.describe(row, tensors=args.tensors))
     return 0
+
+
+def _convert(args: argparse.Namespace) -> int:
+    store = SnapshotStore(args.workspace)
+    state_format = normalize_state_format(args.format)
+    with store.writer():
+        head = store.head()
+        if head is None:
+            raise MeshError("conversion requires a committed workspace")
+        if args.generation is not None:
+            target = next(
+                (ref for ref in _lineage(store, head) if ref.generation == args.generation), None,
+            )
+            if target is None:
+                raise MeshError("requested generation is not visible")
+            selected = store.rewrite_state_format(target, state_format)
+        else:
+            selected = store.rewrite_state_format(head, state_format)
+    show({
+        "generation": selected.ref.generation, "snapshot_sha256": selected.ref.digest,
+        "state_format": selected.state_format, "state_files": list(selected.state_available),
+        "state_sha256": selected.state_digest, "head": head.to_json(),
+    })
+    return 0
+
+
+def _lineage(store: SnapshotStore, head: SnapshotRef) -> list[SnapshotRef]:
+    chain = []
+    current: SnapshotRef | None = head
+    while current is not None:
+        chain.append(current)
+        current = store.manifest(current).parent
+    return chain
 
 
 def _follow(args: argparse.Namespace) -> int:
@@ -200,11 +235,18 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--config", type=Path)
     run.add_argument("--max-windows", type=int)
     run.add_argument("--run-id")
+    run.add_argument(
+        "--state-format", choices=("json-v1", "binary-v2"),
+        help="durable state representation for newly committed snapshots (default: config or json-v1)",
+    )
     run.add_argument("--verified", action="store_true", help="require an equivalent existing checkpoint chain")
     inspect = _workspace(_action(sub, "inspect", "read an existing committed checkpoint", _inspect))
     inspect.add_argument("--generation", type=int)
     inspect.add_argument("--step", type=int)
     inspect.add_argument("--tensors", action="store_true")
+    convert = _workspace(_action(sub, "convert", "rewrite a committed state as json-v1 or binary-v2", _convert))
+    convert.add_argument("--generation", type=int, help="generation to convert (default: HEAD)")
+    convert.add_argument("--format", required=True, choices=("json-v1", "binary-v2"))
     _page(_workspace(_action(sub, "receipts", "read committed step receipts in ascending order", _follow)))
     _page(_workspace(_action(sub, "events", "read local attempt evidence", _events)))
     verify = _workspace(_action(sub, "verify", "compare committed history against a single-process reference", _verify))

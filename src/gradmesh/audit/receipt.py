@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..checkpoint import Snapshot, SnapshotStore
+from ..checkpoint.binary import BYTE_ORDER, DTYPE, ELEMENT_BYTES, tensors_of
 from ..codec import integer
 from ..errors import Invalid
 from .journal import EventJournal
@@ -73,7 +74,8 @@ class ReceiptReader:
         payload: dict[str, Any] = {
             "generation": row.ref.generation, "snapshot_sha256": row.ref.digest, "run_id": state.run_id,
             "committed_step": state.step, "cursor": state.cursor.to_json(), "weight_seen": state.weight_seen,
-            "state_sha256": state.fingerprint, "plan": state.plan.to_json(),
+            "state_sha256": state.fingerprint, "state_format": row.state_format,
+            "state_files": list(row.state_available), "plan": state.plan.to_json(),
             "receipt": None if row.receipt is None else row.receipt.to_v1(),
         }
         if tensors:
@@ -82,6 +84,11 @@ class ReceiptReader:
             payload["velocity"] = layout.named(state.velocity)
         elif payload["receipt"] is not None:
             del payload["receipt"]["gradient"]
+        if row.binary_available:
+            payload["state_binary"] = {
+                "byte_order": BYTE_ORDER, "dtype": DTYPE, "element_bytes": ELEMENT_BYTES,
+                "vectors": ["parameters", "velocity"], "tensors": tensors_of(state),
+            }
         return payload
 
     def inspect(self, *, tensors: bool = False) -> dict[str, Any]:

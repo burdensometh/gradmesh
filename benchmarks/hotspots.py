@@ -113,6 +113,25 @@ def run(directory, windows, seed):
         "oldest_query": early, "newest_query": recent, "verify": audited, "equivalent": True,
     }
 
+    # The same committed trajectory stored as compact binary states must be
+    # smaller on disk and still verify against the single-process reference.
+    binary = root / "archive-binary"
+    binary_report, _ = trial(binary, long, replace(simple, state_format="binary-v2"), verify=False)
+    if binary_report.state_sha256 != result.state_sha256:
+        raise RuntimeError("binary state changed the committed trajectory")
+    binary_difference, binary_audit = audit_call(
+        binary, lambda store: ReferenceRunner(open_dataset(long)).compare(store),
+    )
+    binary_bytes = files_read_bytes(SnapshotStore(binary))
+    if binary_difference is not None or binary_bytes >= files_read_bytes(SnapshotStore(work)):
+        raise RuntimeError(f"binary chain was not smaller or did not verify: {binary_difference}")
+    yield {
+        "scenario": "binary-state-chain", "windows": windows,
+        "v1_stored_bytes": files_read_bytes(SnapshotStore(work)), "binary_stored_bytes": binary_bytes,
+        "smaller_by": files_read_bytes(SnapshotStore(work)) - binary_bytes,
+        "verify": binary_audit, "equivalent": True,
+    }
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()

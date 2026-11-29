@@ -36,5 +36,12 @@ run gradmesh train --verified --workspace "$scratch/restored" --dataset fixtures
 run gradmesh attempts --workspace "$scratch/restored" --limit 6
 run gradmesh profile --workspace "$scratch/restored"
 run gradmesh compare --workspace fixtures/continued --other "$scratch/restored"
+run gradmesh train --workspace "$scratch/compact" --dataset fixtures/weighted --config configs/binary.toml --run-id compact
+run gradmesh verify --workspace "$scratch/compact" --dataset fixtures/weighted
+run gradmesh inspect --workspace "$scratch/compact" --tensors
+run gradmesh convert --workspace "$scratch/compact" --format json-v1 --generation 1
+run gradmesh inventory --workspace "$scratch/compact"
+run gradmesh train --workspace "$scratch/plain" --dataset fixtures/weighted --config configs/binary.toml --state-format json-v1 --run-id compact
+run gradmesh compare --workspace "$scratch/compact" --other "$scratch/plain"
 run python examples/train_and_recover.py
 run python benchmarks/hotspots.py --windows "${GRADMESH_BENCH_WINDOWS:-256}" --seed 19
