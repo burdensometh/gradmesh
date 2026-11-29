@@ -177,7 +177,7 @@ def execute_window(
     receipt = Receipt(
         attempt, group.group_epoch, group.width, window.start, window.end, candidate.step,
         window.sample_count, active, len(window.microbatches), window.identity, weight,
-        state.plan.optimizer.rate, loss, gradient,
+        state.plan.optimizer.rate_for(state.weight_seen), loss, gradient,
     )
     hook(BoundaryEvent(
         Boundary.WINDOW_PREPARED, group.group_epoch, state.step + 1, snapshot.ref.generation,

@@ -109,6 +109,7 @@ class TrajectoryComparison:
                 return self._difference(left, label, expected, observed)
         for label, observed, expected in (
             ("weight", receipt_a.weight, receipt_b.weight),
+            ("learning_rate", receipt_a.learning_rate, receipt_b.learning_rate),
             ("loss_before_update", receipt_a.loss, receipt_b.loss),
         ):
             if not self._equal(observed, expected):

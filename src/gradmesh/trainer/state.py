@@ -2,30 +2,111 @@
 
 from dataclasses import dataclass
 from math import isfinite
-from typing import Any
+from typing import Any, Mapping
 
 from ..codec import expect_digest, fields, integer, name, number, object_digest
 from ..data import Cursor, Dataset
 from ..errors import Invalid, MeshError
 from .model import ModelSpec
 
+MAX_SCHEDULE_TIERS = 32
+
+
+@dataclass(frozen=True, slots=True)
+class ScheduleTier:
+    """One cumulative-weight band of the piecewise learning-rate schedule."""
+
+    threshold: float
+    rate: float
+
+    def __post_init__(self) -> None:
+        threshold = number(self.threshold, "schedule threshold")
+        rate = number(self.rate, "learning rate")
+        if threshold < 0 or rate < 0:
+            raise Invalid("schedule thresholds and learning rates must be nonnegative")
+        object.__setattr__(self, "threshold", threshold)
+        object.__setattr__(self, "rate", rate)
+
+    def to_json(self) -> dict[str, float]:
+        return {"threshold": float(self.threshold), "learning_rate": float(self.rate)}
+
+    @classmethod
+    def from_json(cls, value: Any) -> "ScheduleTier":
+        tier = fields(value, ("threshold", "learning_rate"), "schedule tier")
+        return cls(number(tier["threshold"], "schedule threshold"), number(tier["learning_rate"], "learning rate"))
+
 
 @dataclass(frozen=True, slots=True)
 class OptimizerSpec:
     rate: float = 0.05
     momentum: float = 0.8
+    # Empty keeps the v1 constant rate. Otherwise each tier applies once the cumulative
+    # committed weight reaches its threshold; `rate` is the rate below the first tier.
+    schedule: tuple[ScheduleTier, ...] = ()
 
     def __post_init__(self) -> None:
         if number(self.rate, "learning rate") < 0 or not 0 <= number(self.momentum, "momentum") < 1:
             raise Invalid("learning rate must be nonnegative and momentum is in [0,1)")
+        object.__setattr__(self, "rate", number(self.rate, "learning rate"))
+        object.__setattr__(self, "momentum", number(self.momentum, "momentum"))
+        tiers: list[ScheduleTier] = []
+        raw_schedule = self.schedule
+        if raw_schedule is None or isinstance(raw_schedule, (str, bytes)):
+            raise Invalid("optimizer schedule must be a sequence of threshold/rate pairs")
+        for tier in raw_schedule:
+            if isinstance(tier, ScheduleTier):
+                tiers.append(tier)
+            elif isinstance(tier, Mapping) and set(tier) == {"threshold", "learning_rate"}:
+                tiers.append(ScheduleTier(tier["threshold"], tier["learning_rate"]))
+            elif isinstance(tier, (tuple, list)) and len(tier) == 2:
+                tiers.append(ScheduleTier(tier[0], tier[1]))
+            else:
+                raise Invalid("schedule tiers must be threshold/rate pairs")
+        if len(tiers) > MAX_SCHEDULE_TIERS:
+            raise Invalid("optimizer schedule has too many tiers")
+        previous = -1.0
+        for tier in tiers:
+            if tier.threshold <= previous:
+                raise Invalid("schedule thresholds must be strictly increasing")
+            previous = tier.threshold
+        object.__setattr__(self, "schedule", tuple(tiers))
 
-    def to_json(self) -> dict[str, float]:
-        return {"learning_rate": float(self.rate), "momentum": float(self.momentum)}
+    def rates(self) -> tuple[float, ...]:
+        return (self.rate,) + tuple(tier.rate for tier in self.schedule)
+
+    def rate_for(self, weight_before: float) -> float:
+        """Select the rate from committed cumulative weight, excluding the current window."""
+        if number(weight_before, "committed weight") < 0:
+            raise Invalid("committed weight is negative")
+        selected = self.rate
+        for tier in self.schedule:
+            if weight_before < tier.threshold:
+                break
+            selected = tier.rate
+        return selected
+
+    def to_json(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"learning_rate": float(self.rate), "momentum": float(self.momentum)}
+        if self.schedule:
+            payload["schedule"] = [tier.to_json() for tier in self.schedule]
+        return payload
 
     @classmethod
     def from_json(cls, value: Any) -> "OptimizerSpec":
-        optimizer = fields(value, ("learning_rate", "momentum"), "optimizer")
-        return cls(number(optimizer["learning_rate"], "learning rate"), number(optimizer["momentum"], "momentum"))
+        optimizer = fields(
+            value, ("learning_rate", "momentum"), "optimizer", ("schedule",),
+        )
+        tiers = optimizer.get("schedule")
+        if tiers is None:
+            schedule: tuple[ScheduleTier, ...] = ()
+        else:
+            if not isinstance(tiers, list):
+                raise Invalid("optimizer schedule must be an array")
+            schedule = tuple(ScheduleTier.from_json(item) for item in tiers)
+        return cls(
+            number(optimizer["learning_rate"], "learning rate"),
+            number(optimizer["momentum"], "momentum"), schedule,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,8 +218,9 @@ class Optimizer:
                 state.run_id, state.plan, end, state.step, state.weight_seen, state.parameters, state.velocity,
             )
         spec = state.plan.optimizer
+        rate = spec.rate_for(state.weight_seen)
         velocity = tuple(spec.momentum * prior + value for prior, value in zip(state.velocity, gradient, strict=True))
-        parameters = tuple(prior - spec.rate * value for prior, value in zip(state.parameters, velocity, strict=True))
+        parameters = tuple(prior - rate * value for prior, value in zip(state.parameters, velocity, strict=True))
         return TrainingState(
             state.run_id, state.plan, end, state.step + 1, state.weight_seen + weight, parameters, velocity,
         )

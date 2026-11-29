@@ -18,11 +18,27 @@ Each epoch orders the existing sample IDs by the SHA-256 digest of `[seed, epoch
 
 Workers identify both their group epoch and incarnation. Round identity includes the run, attempt, target step, microbatch, and input state fingerprint, with buckets indexed by the immutable parameter layout. Exact duplicate frames count once. A conflicting duplicate ends the current attempt. The coordinator accepts a seal only if its sample coverage, cardinality, and weight match the authorized rank span.
 
+## Cumulative-weight learning-rate tiers
+
+The optimizer may declare an optional piecewise schedule. Each tier has a `threshold` on the cumulative committed sample weight and the `learning_rate` that applies once that weight is reached. There is no per-window counter: every window selects its tier from `weight_seen` in the committed state it starts from, so a tier switch takes effect on the next window that has weight after the threshold is crossed, not on the window that crosses it. Weight shown in a receipt belongs to that receipt itself and is never added before selection.
+
+```toml
+[optimizer]
+learning_rate = 0.05        # used below the first threshold
+momentum = 0.8
+
+[[optimizer.schedule]]
+threshold = 20.0
+learning_rate = 0.02
+```
+
+A failed attempt re-runs the whole window from the same committed parent, so it selects the same tier and consumes no weight a second time. A zero-weight window commits a skip, leaves `weight_seen` and the optimizer step unchanged, and therefore cannot trigger a switch early. Every committed receipt records the `learning_rate` actually applied, and the independent float and Decimal references recompute the tier from the parent state, so `gradmesh verify` and `gradmesh verify --precision 64` both validate it. Omitting `schedule` keeps the v1 constant-rate semantics, including the exact receipt and state encoding of existing fixtures.
+
 Each committed window atomically publishes one `HEAD` with parameter state, velocity, optimizer settings, data cursor and the receipt. Worker ACKs occur after publication. A worker loss detected before publication causes a new group epoch and a whole-window replay from `HEAD`. A lost ACK leaves the published update committed. Groups shrink by one worker per failed group, down to the configured minimum. Each worker independently installs and acknowledges the chosen snapshot, verifies its assigned tickets, and validates the aggregated gradient broadcast. All current identities must be ready before work begins. The attempt log is an observation stream. The published snapshot chain determines the training state.
 
 Set `reuse_workers = true` in the execution settings to rebind healthy processes on a new group epoch. They clear the previous attempt, retain their process incarnation, and install the selected `HEAD` before accepting new assignments. The default replaces the whole group. If rebind fails, the attempted group is closed and the next retry starts fresh workers.
 
-`gradmesh verify` uses an independent dense single-process reference. Ticket coverage, cursor, counts, and optimizer step must match exactly. Every committed loss, gradient coordinate, parameter, and velocity is compared with `abs(actual-expected) <= 1e-10 + 1e-9*abs(expected)`.
+`gradmesh verify` uses an independent dense single-process reference. Ticket coverage, cursor, counts, optimizer step, and the applied learning rate must match exactly. Every committed loss, gradient coordinate, parameter, and velocity is compared with `abs(actual-expected) <= 1e-10 + 1e-9*abs(expected)`.
 
 ## V1 formats and inspection
 

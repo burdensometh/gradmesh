@@ -161,7 +161,8 @@ class Snapshot:
             raise Corrupt("genesis may not have a receipt")
         if (
             receipt.end != self.state.cursor or receipt.committed_step != self.state.step
-            or receipt.learning_rate != self.state.plan.optimizer.rate
+            # Structural check only; validate_parent re-derives the exact tier from the parent.
+            or receipt.learning_rate not in self.state.plan.optimizer.rates()
             or len(receipt.gradient) != len(self.state.parameters)
         ):
             raise Corrupt("receipt does not agree with its optimizer state")
@@ -175,6 +176,7 @@ class Snapshot:
             or parent.state.cursor != receipt.start
             or parent.state.step + bool(receipt.weight) != self.state.step
             or parent.state.weight_seen + receipt.weight != self.state.weight_seen
+            or receipt.learning_rate != parent.state.plan.optimizer.rate_for(parent.state.weight_seen)
         ):
             raise Corrupt("snapshot and parent do not form one training step")
         if not receipt.weight and (

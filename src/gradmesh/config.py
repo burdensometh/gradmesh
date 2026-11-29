@@ -9,7 +9,21 @@ from .codec import fields, integer, limited_read, number
 from .data import Dataset
 from .errors import Invalid
 from .trainer.model import ModelSpec
-from .trainer.state import OptimizerSpec, TrainingPlan
+from .trainer.state import OptimizerSpec, ScheduleTier, TrainingPlan
+
+
+def _schedule(raw: Any) -> tuple[ScheduleTier, ...]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise Invalid("optimizer schedule must be an array of tables")
+    tiers = []
+    for item in raw:
+        tier = fields(item, ("threshold", "learning_rate"), "schedule tier")
+        tiers.append(
+            ScheduleTier(number(tier["threshold"], "schedule threshold"), number(tier["learning_rate"], "learning rate")),
+        )
+    return tuple(tiers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,11 +83,12 @@ class Config:
             config.get("training", {}), (), "training",
             ("kind", "hidden", "seed", "epochs", "window_size", "microbatch_size"),
         )
-        optimizer = fields(config.get("optimizer", {}), (), "optimizer", ("learning_rate", "momentum"))
+        optimizer = fields(config.get("optimizer", {}), (), "optimizer", ("learning_rate", "momentum", "schedule"))
         defaults = OptimizerSpec()
         policy = OptimizerSpec(
             number(optimizer.get("learning_rate", defaults.rate), "learning rate"),
             number(optimizer.get("momentum", defaults.momentum), "momentum"),
+            _schedule(optimizer.get("schedule")),
         )
         execution = Execution.from_config(config.get("execution", {}))
         return cls(**training, optimizer=policy, execution=execution)

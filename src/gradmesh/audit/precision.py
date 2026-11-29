@@ -113,15 +113,17 @@ class PrecisionReference(ReferenceRunner):
             for coordinate, value in enumerate(contribution):
                 accumulated[coordinate] += value
         coverage = _stable_coverage(window)
+        # Select the tier from the cumulative weight committed before this window.
+        rate = state.plan.optimizer.rate_for(state.weight_seen)
         if not total_weight:
             next_state = TrainingState(
                 state.run_id, state.plan, window.end, state.step, state.weight_seen,
                 state.parameters, state.velocity,
             )
-            return Expected(next_state, seen, active, 0.0, None, (0.0,) * count, coverage)
+            return Expected(next_state, seen, active, 0.0, None, (0.0,) * count, coverage, rate)
         optimizer = state.plan.optimizer
         mu = _float_to_decimal(optimizer.momentum)
-        eta = _float_to_decimal(optimizer.rate)
+        eta = _float_to_decimal(rate)
         gradient = tuple(value / total_weight for value in accumulated)
         velocity = tuple(
             _float_to_decimal(prior) * mu + value
@@ -135,5 +137,5 @@ class PrecisionReference(ReferenceRunner):
         )
         return Expected(
             update, seen, active, float(total_weight), float(total_loss / total_weight),
-            tuple(map(float, gradient)), coverage,
+            tuple(map(float, gradient)), coverage, rate,
         )

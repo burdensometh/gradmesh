@@ -116,6 +116,7 @@ class Expected:
     loss: float | None
     gradient: tuple[float, ...]
     coverage: str
+    learning_rate: float
 
 
 def reference_update(dataset: Dataset, state: TrainingState, window: Window) -> Expected:
@@ -129,12 +130,14 @@ def reference_update(dataset: Dataset, state: TrainingState, window: Window) -> 
             TrainingState(state.run_id, state.plan, window.end, state.step, state.weight_seen,
                           state.parameters, state.velocity),
             len(rows), 0, 0.0, None, (0.0,) * model.parameter_count, coverage,
+            state.plan.optimizer.rate_for(state.weight_seen),
         )
     examples = [sample_gradient(model, state.parameters, sample) for sample in rows]
     gradient = tuple(fsum(column) / weight for column in zip(*(gradient for gradient, _ in examples), strict=True))
     loss = fsum(error for _, error in examples) / weight
     mu = state.plan.optimizer.momentum
-    eta = state.plan.optimizer.rate
+    # The tier is chosen from the cumulative weight committed before this window.
+    eta = state.plan.optimizer.rate_for(state.weight_seen)
     v_next, theta_next = [], []
     for index, slope in enumerate(gradient):
         velocity = state.velocity[index] * mu + slope
@@ -143,7 +146,7 @@ def reference_update(dataset: Dataset, state: TrainingState, window: Window) -> 
     return Expected(
         TrainingState(state.run_id, state.plan, window.end, state.step + 1, state.weight_seen + weight,
                       tuple(theta_next), tuple(v_next)),
-        len(rows), active, weight, loss, gradient, coverage,
+        len(rows), active, weight, loss, gradient, coverage, eta,
     )
 
 
@@ -225,6 +228,7 @@ class ReferenceRunner:
             "sample_count": (receipt.count, expected.count),
             "active_samples": (receipt.active, expected.active),
             "coverage": (receipt.coverage_sha256, expected.coverage),
+            "learning_rate": (receipt.learning_rate, expected.learning_rate),
         }
         for field, (observed, target) in exact.items():
             if observed != target:
