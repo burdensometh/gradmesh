@@ -1,0 +1,20 @@
+[training]
+kind = "linear"
+seed = 19
+epochs = 2
+window_size = 6
+microbatch_size = 3
+sampling = "replacement"
+samples_per_epoch = 10
+
+[optimizer]
+learning_rate = 0.05
+momentum = 0.8
+
+[execution]
+workers = 3
+min_workers = 2
+max_attempts = 4
+bucket_size = 5
+timeout_ms = 6000
+heartbeat_ms = 100

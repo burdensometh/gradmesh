@@ -5,7 +5,7 @@ from math import isfinite
 from typing import Any
 
 from ..codec import expect_digest, fields, integer, name, number, object_digest
-from ..data import Cursor, Dataset
+from ..data import PERMUTATION, SAMPLING, Cursor, Dataset
 from ..errors import Invalid, MeshError
 from .model import ModelSpec
 
@@ -37,6 +37,8 @@ class TrainingPlan:
     epochs: int
     window_size: int
     microbatch_size: int
+    sampling: str = PERMUTATION
+    samples_per_epoch: int | None = None
 
     def __post_init__(self) -> None:
         expect_digest(self.dataset, "training dataset")
@@ -44,24 +46,40 @@ class TrainingPlan:
         integer(self.epochs, "epochs", 1, 1_000_000)
         integer(self.window_size, "window size", 1, 8192)
         integer(self.microbatch_size, "microbatch size", 1, self.window_size)
+        if self.sampling not in SAMPLING:
+            raise Invalid("sampling must be permutation or replacement")
+        if self.sampling == PERMUTATION and self.samples_per_epoch is not None:
+            raise Invalid("permutation sampling derives its epoch length from the dataset")
+        if self.sampling == PERMUTATION:
+            return
+        integer(self.samples_per_epoch, "samples per epoch", 1, 262_144)
 
     def check_dataset(self, dataset: Dataset) -> None:
         if dataset.identity.fingerprint != self.dataset or self.model.width != dataset.identity.width:
             raise Invalid("dataset identity or model width does not match this training plan")
+        if self.sampling == "replacement":
+            integer(self.samples_per_epoch, "samples per epoch", 1, 262_144)
 
     def to_json(self) -> dict[str, Any]:
         return {
             "dataset": self.dataset, "model": self.model.to_json(), "optimizer": self.optimizer.to_json(),
             "seed": self.seed, "epochs": self.epochs, "window_size": self.window_size,
-            "microbatch_size": self.microbatch_size,
+            "microbatch_size": self.microbatch_size, "sampling": self.sampling,
+            "samples_per_epoch": self.samples_per_epoch,
         }
 
     @classmethod
     def from_json(cls, value: Any) -> "TrainingPlan":
-        raw = fields(value, ("dataset", "model", "optimizer", "seed", "epochs", "window_size", "microbatch_size"), "training plan")
+        raw = fields(
+            value,
+            ("dataset", "model", "optimizer", "seed", "epochs", "window_size", "microbatch_size"),
+            "training plan",
+            ("sampling", "samples_per_epoch"),
+        )
         return cls(
             raw["dataset"], ModelSpec.from_json(raw["model"]), OptimizerSpec.from_json(raw["optimizer"]),
             raw["seed"], raw["epochs"], raw["window_size"], raw["microbatch_size"],
+            raw.get("sampling", PERMUTATION), raw.get("samples_per_epoch"),
         )
 
 
@@ -82,6 +100,9 @@ class TrainingState:
             raise Invalid("consumed weight is negative")
         if self.cursor.epoch > self.plan.epochs or self.cursor.epoch == self.plan.epochs and self.cursor.ordinal:
             raise Invalid("state cursor is beyond the last epoch")
+        planned_size = self.plan.samples_per_epoch
+        if planned_size is not None and self.cursor.ordinal > planned_size:
+            raise Invalid("state cursor ordinal is beyond its replacement plan")
         if len(self.parameters) != self.plan.model.parameter_count or len(self.velocity) != len(self.parameters):
             raise Invalid("state vectors do not match model layout")
         if not all(isfinite(value) for value in self.parameters + self.velocity):

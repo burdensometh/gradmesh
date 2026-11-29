@@ -6,7 +6,7 @@ import tomllib
 from typing import Any
 
 from .codec import fields, integer, limited_read, number
-from .data import Dataset
+from .data import PERMUTATION, SAMPLING, Dataset
 from .errors import Invalid
 from .trainer.model import ModelSpec
 from .trainer.state import OptimizerSpec, TrainingPlan
@@ -49,6 +49,8 @@ class Config:
     epochs: int = 2
     window_size: int = 8
     microbatch_size: int = 3
+    sampling: str = PERMUTATION
+    samples_per_epoch: int | None = None
     optimizer: OptimizerSpec = OptimizerSpec()
     execution: Execution = Execution()
 
@@ -56,6 +58,7 @@ class Config:
         return TrainingPlan(
             data.identity.fingerprint, ModelSpec(self.kind, data.identity.width, self.hidden), self.optimizer,
             self.seed, self.epochs, self.window_size, self.microbatch_size,
+            self.sampling, self.samples_per_epoch,
         )
 
     @classmethod
@@ -67,7 +70,8 @@ class Config:
         config = fields(raw, (), "configuration", ("training", "optimizer", "execution"))
         training = fields(
             config.get("training", {}), (), "training",
-            ("kind", "hidden", "seed", "epochs", "window_size", "microbatch_size"),
+            ("kind", "hidden", "seed", "epochs", "window_size", "microbatch_size",
+             "sampling", "samples_per_epoch"),
         )
         optimizer = fields(config.get("optimizer", {}), (), "optimizer", ("learning_rate", "momentum"))
         defaults = OptimizerSpec()
@@ -76,4 +80,15 @@ class Config:
             number(optimizer.get("momentum", defaults.momentum), "momentum"),
         )
         execution = Execution.from_config(config.get("execution", {}))
-        return cls(**training, optimizer=policy, execution=execution)
+        sampling = training.get("sampling", PERMUTATION)
+        if sampling not in SAMPLING:
+            raise Invalid("training sampling must be permutation or replacement")
+        samples_per_epoch = training.get("samples_per_epoch")
+        if sampling == PERMUTATION and samples_per_epoch is not None:
+            raise Invalid("samples_per_epoch is only valid with replacement sampling")
+        if sampling == "replacement" and samples_per_epoch is None:
+            raise Invalid("replacement sampling requires samples_per_epoch")
+        return cls(
+            **{key: value for key, value in training.items() if key != "sampling"},
+            sampling=sampling, optimizer=policy, execution=execution,
+        )

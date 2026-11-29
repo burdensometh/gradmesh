@@ -1,7 +1,11 @@
 from .dataset import Dataset, DatasetIdentity, Sample, open_dataset, write_dataset
-from .plan import Cursor, SampleTicket, Shard, ShardLedger, Window, WindowPlanner
+from .plan import (
+    PERMUTATION, REPLACEMENT, SAMPLING, Cursor, SampleTicket, Shard, ShardLedger, Window,
+    WindowPlanner, epoch_length, planned_window, replacement_choice,
+)
 
 __all__ = [
-    "Cursor", "Dataset", "DatasetIdentity", "Sample", "SampleTicket", "Shard", "ShardLedger",
-    "Window", "WindowPlanner", "open_dataset", "write_dataset",
+    "PERMUTATION", "REPLACEMENT", "SAMPLING", "Cursor", "Dataset", "DatasetIdentity", "Sample",
+    "SampleTicket", "Shard", "ShardLedger", "Window", "WindowPlanner", "epoch_length",
+    "open_dataset", "planned_window", "replacement_choice", "write_dataset",
 ]

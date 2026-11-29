@@ -1,12 +1,19 @@
 """Global windows and per-attempt rank ownership."""
 
 from dataclasses import dataclass
+from hashlib import sha256
+import json
 from math import fsum
 from typing import Any
 
 from ..codec import expect_digest, fields, integer, name, object_digest
 from ..errors import Invalid
 from .dataset import Dataset
+
+PERMUTATION = "permutation"
+REPLACEMENT = "replacement"
+SAMPLING = (PERMUTATION, REPLACEMENT)
+MAX_PLAN_ORDINAL = 262_144
 
 
 @dataclass(frozen=True, slots=True, order=True)
@@ -16,7 +23,7 @@ class Cursor:
 
     def __post_init__(self) -> None:
         integer(self.epoch, "epoch", 0, 1_000_000)
-        integer(self.ordinal, "ordinal", 0, 262_144)
+        integer(self.ordinal, "ordinal", 0, MAX_PLAN_ORDINAL)
 
     def to_json(self) -> dict[str, int]:
         return {"epoch": self.epoch, "ordinal": self.ordinal}
@@ -73,38 +80,104 @@ class Window:
         return sum(map(len, self.microbatches))
 
 
+def epoch_length(dataset: Dataset, sampling: str, samples_per_epoch: int | None) -> int:
+    """Number of planned occurrence positions in one epoch for the sampling contract."""
+    if sampling == PERMUTATION:
+        if samples_per_epoch is not None:
+            raise Invalid("permutation sampling derives its epoch length from the dataset")
+        return dataset.identity.count
+    if sampling != REPLACEMENT:
+        raise Invalid(f"unknown sampling contract {sampling!r}")
+    return integer(samples_per_epoch, "samples per epoch", 1, MAX_PLAN_ORDINAL)
+
+
+def replacement_choice(dataset: Dataset, seed: int, epoch: int, ordinal: int) -> str:
+    """The single sample ID occupying one fixed replacement-sampling occurrence.
+
+    The digest draws independently with replacement, so the same sample may own
+    several occurrence positions, each carrying its full declared weight once.
+    """
+    key = json.dumps(
+        [seed, epoch, ordinal], separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    digest = sha256(key).digest()
+    sample_ids = dataset.records
+    index = int.from_bytes(digest[:8], "big") % len(sample_ids)
+    return tuple(sample_ids)[index]
+
+
+def planned_window(
+    dataset: Dataset, *, seed: int, epochs: int, window: int, microbatch: int,
+    sampling: str = PERMUTATION, samples_per_epoch: int | None = None,
+    cursor: Cursor,
+) -> Window | None:
+    """Build the deterministic window at ``cursor`` under either sampling contract.
+
+    The result is a pure function of the dataset, the plan parameters and the
+    cursor, so a reformed group replays the identical occurrence sequence.
+    """
+    length = epoch_length(dataset, sampling, samples_per_epoch)
+    if cursor.epoch == epochs and cursor.ordinal == 0:
+        return None
+    if cursor.epoch >= epochs or cursor.ordinal >= length:
+        raise Invalid("cursor is outside the training plan")
+    stop = min(cursor.ordinal + window, length)
+    if sampling == PERMUTATION:
+        ordered = tuple(sorted(
+            dataset.records,
+            key=lambda key: (object_digest([seed, cursor.epoch, key]), key),
+        ))
+        chosen = tuple(ordered[i] for i in range(cursor.ordinal, stop))
+    else:
+        chosen = tuple(
+            replacement_choice(dataset, seed, cursor.epoch, i)
+            for i in range(cursor.ordinal, stop)
+        )
+    end = Cursor(cursor.epoch + 1, 0) if stop == length else Cursor(cursor.epoch, stop)
+    identity = dataset.identity.fingerprint
+    tickets = tuple(
+        SampleTicket(identity, cursor.epoch, i, chosen[i - cursor.ordinal])
+        for i in range(cursor.ordinal, stop)
+    )
+    return Window(cursor, end, tuple(
+        tickets[i : i + microbatch] for i in range(0, len(tickets), microbatch)
+    ))
+
+
 class WindowPlanner:
-    def __init__(self, dataset: Dataset, *, seed: int, epochs: int, window: int, microbatch: int):
+    def __init__(
+        self,
+        dataset: Dataset,
+        *,
+        seed: int,
+        epochs: int,
+        window: int,
+        microbatch: int,
+        sampling: str = PERMUTATION,
+        samples_per_epoch: int | None = None,
+    ):
         self.dataset = dataset
         self.seed = integer(seed, "shuffle seed")
         self.epochs = integer(epochs, "epoch count", 1, 1_000_000)
         self.window = integer(window, "window size", 1, 8192)
         self.microbatch = integer(microbatch, "microbatch size", 1, self.window)
-        self._epoch = -1
-        self._ids: tuple[str, ...] = ()
+        if sampling not in SAMPLING:
+            raise Invalid("sampling must be permutation or replacement")
+        self.sampling = sampling
+        self.samples_per_epoch = epoch_length(dataset, sampling, samples_per_epoch)
         self._identity = dataset.identity.fingerprint
 
+    @property
+    def epoch_size(self) -> int:
+        return self.samples_per_epoch
+
     def plan(self, cursor: Cursor) -> Window | None:
-        count = self.dataset.identity.count
-        if cursor.epoch == self.epochs and cursor.ordinal == 0:
-            return None
-        if cursor.epoch >= self.epochs or cursor.ordinal >= count:
-            raise Invalid("cursor is outside the training plan")
-        if self._epoch != cursor.epoch:
-            self._ids = tuple(sorted(
-                self.dataset.records,
-                key=lambda key: (object_digest([self.seed, cursor.epoch, key]), key),
-            ))
-            self._epoch = cursor.epoch
-        stop = min(cursor.ordinal + self.window, count)
-        end = Cursor(cursor.epoch + 1, 0) if stop == count else Cursor(cursor.epoch, stop)
-        tickets = tuple(
-            SampleTicket(self._identity, cursor.epoch, i, self._ids[i])
-            for i in range(cursor.ordinal, stop)
+        return planned_window(
+            self.dataset, seed=self.seed, epochs=self.epochs, window=self.window,
+            microbatch=self.microbatch, sampling=self.sampling,
+            samples_per_epoch=None if self.sampling == PERMUTATION else self.samples_per_epoch,
+            cursor=cursor,
         )
-        return Window(cursor, end, tuple(
-            tickets[i : i + self.microbatch] for i in range(0, len(tickets), self.microbatch)
-        ))
 
 
 @dataclass(frozen=True, slots=True)

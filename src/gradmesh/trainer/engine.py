@@ -108,6 +108,7 @@ class Trainer:
             planner = WindowPlanner(
                 dataset, seed=plan.seed, epochs=plan.epochs,
                 window=plan.window_size, microbatch=plan.microbatch_size,
+                sampling=plan.sampling, samples_per_epoch=plan.samples_per_epoch,
             )
             name = snapshot.state.run_id
             with EventJournal(self.store.root, name) as events, GroupSupervisor(

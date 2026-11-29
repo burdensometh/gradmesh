@@ -7,7 +7,7 @@ from math import fsum, isfinite, tanh
 from typing import Any
 
 from ..checkpoint import Snapshot, SnapshotRef, SnapshotStore
-from ..data import Cursor, Dataset, Sample, SampleTicket, Window
+from ..data import PERMUTATION, Cursor, Dataset, Sample, SampleTicket, Window
 from ..errors import Corrupt, Invalid
 from ..trainer.model import ModelSpec
 from ..trainer.state import TrainingPlan, TrainingState
@@ -16,6 +16,14 @@ from ..trainer.state import TrainingPlan, TrainingState
 def _order_key(seed: int, epoch: int, row: str) -> tuple[bytes, str]:
     key = json.dumps([seed, epoch, row], separators=(",", ":"), ensure_ascii=False).encode()
     return sha256(key).digest(), row
+
+
+def _replacement_id(dataset: Dataset, seed: int, epoch: int, ordinal: int) -> str:
+    # Independent reimplementation of the fixed replacement draw contract.
+    key = json.dumps([seed, epoch, ordinal], separators=(",", ":"), ensure_ascii=False).encode()
+    draw = sha256(key).digest()
+    ids = tuple(dataset.records)
+    return ids[int.from_bytes(draw[:8], "big") % len(ids)]
 
 
 def _stable_coverage(window: Window) -> str:
@@ -27,18 +35,26 @@ def _stable_coverage(window: Window) -> str:
 
 
 def reference_window(dataset: Dataset, plan: TrainingPlan, cursor: Cursor) -> Window | None:
+    length = plan.samples_per_epoch if plan.sampling == "replacement" else dataset.identity.count
     if cursor.epoch == plan.epochs and cursor.ordinal == 0:
         return None
-    if cursor.epoch >= plan.epochs or cursor.ordinal >= dataset.identity.count:
+    if cursor.epoch >= plan.epochs or cursor.ordinal >= length:
         raise Corrupt("reference cursor is outside its training plan")
-    ids = sorted(dataset.records, key=lambda label: _order_key(plan.seed, cursor.epoch, label))
-    end = min(len(ids), cursor.ordinal + plan.window_size)
+    end = min(length, cursor.ordinal + plan.window_size)
+    if plan.sampling == PERMUTATION:
+        ids = sorted(dataset.records, key=lambda label: _order_key(plan.seed, cursor.epoch, label))
+        chosen = tuple(ids[index] for index in range(cursor.ordinal, end))
+    else:
+        chosen = tuple(
+            _replacement_id(dataset, plan.seed, cursor.epoch, index)
+            for index in range(cursor.ordinal, end)
+        )
     parts = tuple(
-        tuple(SampleTicket(plan.dataset, cursor.epoch, index, ids[index])
+        tuple(SampleTicket(plan.dataset, cursor.epoch, index, chosen[index - cursor.ordinal])
               for index in range(first, min(first + plan.microbatch_size, end)))
         for first in range(cursor.ordinal, end, plan.microbatch_size)
     )
-    next_cursor = Cursor(cursor.epoch + 1, 0) if end == len(ids) else Cursor(cursor.epoch, end)
+    next_cursor = Cursor(cursor.epoch + 1, 0) if end == length else Cursor(cursor.epoch, end)
     return Window(cursor, next_cursor, parts)
 
 

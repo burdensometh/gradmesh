@@ -111,6 +111,7 @@ class PlanPreview:
         planner = WindowPlanner(
             self.dataset, seed=plan.seed, epochs=plan.epochs,
             window=plan.window_size, microbatch=plan.microbatch_size,
+            sampling=plan.sampling, samples_per_epoch=plan.samples_per_epoch,
         )
         ledger = ShardLedger(self.dataset)
         cursor = start
