@@ -46,19 +46,27 @@ class AssignmentTiming:
     active: int
     weight: float
     features: int
+    effective_features: int
     coverage: str
 
     @classmethod
     def read(cls, document: Any, expected_rank: int) -> "AssignmentTiming":
-        raw = fields(document, ("rank", "count", "active", "weight", "features", "coverage"), "profile assignment")
+        raw = fields(
+            document, ("rank", "count", "active", "weight", "features", "coverage"), "profile assignment",
+            ("effective_features",),
+        )
         rank = integer(raw["rank"], "assignment rank", expected_rank, expected_rank)
         count = integer(raw["count"], "assignment record count", 0, 8192)
         active = integer(raw["active"], "active record count", 0, count)
         features = integer(raw["features"], "rank feature count", 0, count * 1024)
+        effective = integer(
+            raw.get("effective_features", features), "effective rank feature count", 0, features,
+        )
         weight = number(raw["weight"], "assignment weight")
         if weight < 0 or bool(active) != bool(weight):
             raise Invalid("rank assignment weight is inconsistent with its active count")
-        return cls(rank, count, active, weight, features, expect_digest(raw["coverage"], "rank coverage"))
+        return cls(rank, count, active, weight, features, effective,
+                   expect_digest(raw["coverage"], "rank coverage"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,13 +81,25 @@ class RoundTiming:
     samples: int
     assignments: tuple[AssignmentTiming, ...] = ()
 
+    @property
+    def rank_loads(self) -> tuple[int, ...]:
+        if self.assignments:
+            return tuple(item.effective_features for item in self.assignments)
+        return ()
+
+    @property
+    def max_rank_load(self) -> int | None:
+        loads = self.rank_loads
+        return max(loads) if loads else None
+
     @classmethod
     def read(cls, document: Any) -> "RoundTiming":
         values = fields(
             document, (
                 "microbatch", "round_trip_ns", "rank_compute_ns", "rank_skew_ns", "duplicate_frames",
                 "stale_frames", "sample_count", "weight",
-            ), "round timings", ("assignments",),
+            ), "round timings",
+            ("assignments", "rank_effective_features", "max_rank_effective_features", "load_imbalance_features"),
         )
         durations = values["rank_compute_ns"]
         if not isinstance(durations, list) or not 2 <= len(durations) <= 64:
@@ -102,6 +122,20 @@ class RoundTiming:
                 fsum(item.weight for item in assignments), weight, rel_tol=1e-14, abs_tol=0.0,
             ):
                 raise Invalid("rank assignments do not sum to the measured round")
+            loads = tuple(item.effective_features for item in assignments)
+            recorded = values.get("rank_effective_features")
+            if recorded is not None and (
+                not isinstance(recorded, list) or tuple(integer(v, "rank feature load") for v in recorded) != loads
+            ):
+                raise Invalid("rank feature load summary disagrees with its assignments")
+            if values.get("max_rank_effective_features") is not None and integer(
+                values["max_rank_effective_features"], "maximum rank load", 0
+            ) != max(loads):
+                raise Invalid("maximum rank load disagrees with its assignments")
+            if values.get("load_imbalance_features") is not None and integer(
+                values["load_imbalance_features"], "load imbalance", 0
+            ) != max(loads) - min(loads):
+                raise Invalid("load imbalance disagrees with its assignments")
         return cls(
             integer(values["microbatch"], "microbatch index"),
             integer(values["round_trip_ns"], "microbatch duration"),
@@ -207,7 +241,7 @@ class TrainingProfile:
             raise Corrupt(f"invalid profile measurements: {exc}") from exc
         measured_attempts = [item for item in self._timings.values() if len(item.rounds) == item.expected_rounds]
         by_rank: dict[int, list[int]] = defaultdict(list)
-        round_ns, skew_ns, gap_ns = [], [], []
+        round_ns, skew_ns, gap_ns, max_loads, load_gaps = [], [], [], [], []
         duplicates = stale = 0
         partitions: dict[int, Counter[str]] = defaultdict(Counter)
         for attempt in measured_attempts:
@@ -219,11 +253,15 @@ class TrainingProfile:
                 stale += item.stale
                 for rank, value in enumerate(item.compute_ns):
                     by_rank[rank].append(value)
+                if item.rank_loads:
+                    max_loads.append(max(item.rank_loads))
+                    load_gaps.append(max(item.rank_loads) - min(item.rank_loads))
                 for assignment in item.assignments:
                     counter = partitions[assignment.rank]
                     counter["records"] += assignment.count
                     counter["active"] += assignment.active
                     counter["feature_values"] += assignment.features
+                    counter["effective_feature_values"] += assignment.effective_features
                     counter["empty_rounds"] += not assignment.count
         windows = [item.elapsed_ns for item in measured_attempts]
         return {
@@ -236,6 +274,8 @@ class TrainingProfile:
             "round_trip": Distribution.of(round_ns).to_json(),
             "slowest_rank_gap": Distribution.of(gap_ns).to_json(),
             "rank_skew": Distribution.of(skew_ns).to_json(),
+            "heaviest_rank_effective_features": Distribution.of(max_loads).to_json(),
+            "rank_load_imbalance_features": Distribution.of(load_gaps).to_json(),
             "compute_by_rank": {rank: Distribution.of(values).to_json() for rank, values in by_rank.items()},
             "assigned_work_by_rank": {rank: dict(values) for rank, values in partitions.items()},
         }

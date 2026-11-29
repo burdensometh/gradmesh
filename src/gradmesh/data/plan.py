@@ -113,30 +113,77 @@ class Shard:
     tickets: tuple[SampleTicket, ...]
     active_samples: int
     weight: float
+    effective_features: int
     digest: str
+
+    @property
+    def load(self) -> int:
+        """Balancing workload: nonzero features owned by positive-weight samples."""
+        return self.effective_features
 
     def to_json(self) -> dict[str, Any]:
         return {
             "rank": self.rank, "tickets": [ticket.to_json() for ticket in self.tickets],
-            "active_samples": self.active_samples, "weight": self.weight, "digest": self.digest,
+            "active_samples": self.active_samples, "weight": self.weight,
+            "effective_features": self.effective_features, "digest": self.digest,
         }
 
 
+def ticket_load(dataset: Dataset, ticket: SampleTicket) -> int:
+    """Nonzero feature count of an effective (positive-weight) sample, else zero."""
+    sample = dataset.records[ticket.sample_id]
+    return len(sample.features) if sample.weight > 0 else 0
+
+
+def contiguous_loads(dataset: Dataset, tickets: tuple[SampleTicket, ...], ranks: int) -> tuple[int, ...]:
+    """Feature load of the legacy equal-count contiguous split, used as a skew baseline."""
+    integer(ranks, "ranks", 1, 64)
+    quotient, spare = divmod(len(tickets), ranks)
+    loads: list[int] = []
+    offset = 0
+    for rank in range(ranks):
+        length = quotient + (rank < spare)
+        loads.append(sum(ticket_load(dataset, item) for item in tickets[offset : offset + length]))
+        offset += length
+    return tuple(loads)
+
+
 class ShardLedger:
-    """A fixed global window partitioned into contiguous, rank-owned spans."""
+    """A fixed global window partitioned by deterministic feature-load balancing.
+
+    The global window, ticket order, and sample weights never change. Each ticket
+    keeps exactly one owning rank, but ranks no longer receive equal-length spans.
+    Workload is measured by the nonzero feature count of effective (positive
+    weight) samples; zero-weight samples cost nothing. Tickets are visited in a
+    fixed longest-processing-time order (heaviest load first, ordinal tie) and
+    each goes to the currently lightest rank, with rank order breaking load
+    ties. The result is a pure function of the tickets, their dataset rows, and
+    the group width, so every process derives the identical partition without
+    any timing or randomness dependence.
+    """
 
     def __init__(self, dataset: Dataset):
         self.dataset = dataset
 
     def assign(self, tickets: tuple[SampleTicket, ...], ranks: int) -> tuple[Shard, ...]:
         integer(ranks, "ranks", 1, 64)
-        quotient, spare = divmod(len(tickets), ranks)
-        offset = 0
+        owned: list[list[SampleTicket]] = [[] for _ in range(ranks)]
+        loads = [0] * ranks
+        # Longest-processing-time order with a total, timing-independent tie key:
+        # heavier effective feature counts first, then ticket ordinal. Zero-load
+        # (zero-weight) tickets sort last and only fill ranks via the rank tie.
+        ordered = sorted(tickets, key=lambda item: (-ticket_load(self.dataset, item), item.ordinal))
+        for ticket in ordered:
+            rank = min(range(ranks), key=lambda candidate: (loads[candidate], candidate))
+            owned[rank].append(ticket)
+            loads[rank] += ticket_load(self.dataset, ticket)
         shards = []
-        for rank in range(ranks):
-            length = quotient + (rank < spare)
-            owned = tickets[offset : offset + length]
-            offset += length
-            weights = tuple(self.dataset.records[item.sample_id].weight for item in owned)
-            shards.append(Shard(rank, owned, sum(x > 0 for x in weights), fsum(weights), coverage(owned)))
+        for rank, items in enumerate(owned):
+            items.sort(key=lambda item: item.ordinal)
+            owned_tickets = tuple(items)
+            weights = tuple(self.dataset.records[item.sample_id].weight for item in owned_tickets)
+            shards.append(Shard(
+                rank, owned_tickets, sum(weight > 0 for weight in weights), fsum(weights), loads[rank],
+                coverage(owned_tickets),
+            ))
         return tuple(shards)

@@ -9,7 +9,7 @@ from ..codec import integer
 from ..errors import Invalid
 from ..trainer.state import TrainingPlan
 from .dataset import Dataset
-from .plan import Cursor, Shard, ShardLedger, Window, WindowPlanner
+from .plan import Cursor, Shard, ShardLedger, Window, WindowPlanner, ticket_load
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +19,7 @@ class RankWork:
     active_count: int
     effective_weight: float
     nonzero_features: int
+    effective_features: int
     assigned_ordinals: tuple[int, ...]
 
     @classmethod
@@ -26,6 +27,7 @@ class RankWork:
         return cls(
             shard.rank, len(shard.tickets), shard.active_samples, shard.weight,
             sum(len(dataset.records[item.sample_id].features) for item in shard.tickets),
+            sum(ticket_load(dataset, item) for item in shard.tickets),
             tuple(item.ordinal for item in shard.tickets),
         )
 
@@ -33,6 +35,7 @@ class RankWork:
         report: dict[str, Any] = {
             "rank": self.rank, "count": self.count, "active_count": self.active_count,
             "weight": self.effective_weight, "feature_values": self.nonzero_features,
+            "effective_feature_values": self.effective_features,
         }
         if ordinals:
             report["ordinals"] = self.assigned_ordinals
@@ -52,10 +55,20 @@ class PartitionView:
     def max_features(self) -> int:
         return max(rank.nonzero_features for microbatch in self.shards for rank in microbatch)
 
+    @property
+    def max_effective_features(self) -> int:
+        return max(rank.effective_features for microbatch in self.shards for rank in microbatch)
+
+    @property
+    def total_effective_features(self) -> int:
+        return sum(rank.effective_features for microbatch in self.shards for rank in microbatch)
+
     def to_json(self, *, ordinals: bool) -> dict[str, Any]:
         return {
             "rank_count": self.rank_count, "empty_rank_shards": self.empty_ranks,
             "max_features_in_a_shard": self.max_features,
+            "max_effective_features_in_a_shard": self.max_effective_features,
+            "total_effective_features": self.total_effective_features,
             "microbatches": [
                 {"index": index, "ranks": [rank.to_json(ordinals=ordinals) for rank in workers]}
                 for index, workers in enumerate(self.shards)
@@ -92,7 +105,7 @@ class PlanPreview:
             for microbatch in window.microbatches:
                 items = sharder.assign(microbatch, workers)
                 rows = tuple(ticket for item in items for ticket in item.tickets)
-                if rows != microbatch:
+                if sorted(ticket.ordinal for ticket in rows) != sorted(ticket.ordinal for ticket in microbatch):
                     raise RuntimeError("projected rank ownership omitted or repeated a ticket")
                 microbatch_views.append(tuple(RankWork.from_shard(self.dataset, item) for item in items))
             plans.append(PartitionView(workers, tuple(microbatch_views)))

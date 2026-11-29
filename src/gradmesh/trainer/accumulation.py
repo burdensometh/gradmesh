@@ -24,6 +24,7 @@ class RankMeasurement:
     weight: float
     active: int
     features: int
+    effective_features: int
     coverage: str
 
     @classmethod
@@ -31,13 +32,14 @@ class RankMeasurement:
         features = sum(len(dataset.records[ticket.sample_id].features) for ticket in partition.tickets)
         return cls(
             partition.rank, len(partition.tickets), partition.weight,
-            partition.active_samples, features, partition.digest,
+            partition.active_samples, features, partition.effective_features, partition.digest,
         )
 
     def to_json(self) -> dict[str, Any]:
         return {
             "rank": self.rank, "count": self.count, "weight": self.weight,
-            "active": self.active, "features": self.features, "coverage": self.coverage,
+            "active": self.active, "features": self.features,
+            "effective_features": self.effective_features, "coverage": self.coverage,
         }
 
 
@@ -52,6 +54,19 @@ class RoundMeasurement:
     stale_frames: int
     assignments: tuple[RankMeasurement, ...]
 
+    @property
+    def rank_loads(self) -> tuple[int, ...]:
+        return tuple(item.effective_features for item in self.assignments)
+
+    @property
+    def max_rank_load(self) -> int:
+        return max(self.rank_loads)
+
+    @property
+    def load_imbalance(self) -> int:
+        loads = self.rank_loads
+        return max(loads) - min(loads)
+
     def to_json(self) -> dict[str, Any]:
         compute = self.rank_compute_ns
         return {
@@ -59,6 +74,9 @@ class RoundMeasurement:
             "round_trip_ns": self.elapsed_ns, "rank_compute_ns": list(compute),
             "rank_skew_ns": max(compute) - min(compute), "duplicate_frames": self.duplicate_frames,
             "stale_frames": self.stale_frames,
+            "rank_effective_features": list(self.rank_loads),
+            "max_rank_effective_features": self.max_rank_load,
+            "load_imbalance_features": self.load_imbalance,
             "assignments": [assignment.to_json() for assignment in self.assignments],
         }
 

@@ -1,11 +1,11 @@
-"""Worker-side validation of exact contiguous assignment and window progress."""
+"""Worker-side validation of exact load-balanced assignment and window progress."""
 
 from dataclasses import dataclass
 from math import fsum, isclose
 
 from ..collective.messages import CollectiveValue, WorkAssignment
 from ..collective.protocol import Member
-from ..data import Dataset, SampleTicket, Window, WindowPlanner
+from ..data import Dataset, SampleTicket, ShardLedger, Window, WindowPlanner
 from ..errors import ProtocolError
 from ..trainer.state import TrainingState
 
@@ -22,6 +22,7 @@ class WorkerOwnership:
     def __init__(self, dataset: Dataset, member: Member, initial: TrainingState):
         self.dataset = dataset
         self.member = member
+        self.ledger = ShardLedger(dataset)
         plan = initial.plan
         self.planner = WindowPlanner(
             dataset, seed=plan.seed, epochs=plan.epochs,
@@ -51,14 +52,13 @@ class WorkerOwnership:
         elif self._shape != shape:
             raise ProtocolError("worker assignments disagree on the layout of a single attempt")
         ticket_set = window.microbatches[self._microbatch]
-        count, spare = divmod(len(ticket_set), shape.group_size)
-        start = self.member.rank * count + min(spare, self.member.rank)
-        stop = start + count + (self.member.rank < spare)
-        assigned = ticket_set[start:stop]
-        if assigned != assignment.tickets:
-            raise ProtocolError("worker command does not contain exactly its authorized sample span")
+        # Both sides derive the same deterministic feature-load partition.
+        partitions = self.ledger.assign(ticket_set, shape.group_size)
+        authorized = partitions[self.member.rank].tickets
+        if assignment.tickets != authorized:
+            raise ProtocolError("worker command does not contain exactly its authorized sample tickets")
         self._pending = True
-        return assigned
+        return authorized
 
     def finish_round(self, value: CollectiveValue) -> None:
         if not self._pending:
