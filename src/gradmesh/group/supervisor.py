@@ -1,4 +1,12 @@
-"""Real spawned processes, readiness barriers, and elastic group reconstruction."""
+"""Real spawned processes, readiness barriers, and elastic group reconstruction.
+
+Cold start, healthy-process rejoin and commit broadcast all use one installation
+contract: the coordinator sends the complete snapshot and every member installs
+it under the transition it is authorised to perform, acknowledging only after the
+state is actually installed. A rejoin request is never readiness on its own, and
+an acknowledgement that is not bound to the installation currently in flight is
+stale: it is discarded instead of releasing the next window.
+"""
 
 from collections import deque
 from collections.abc import Callable
@@ -21,11 +29,14 @@ from ..config import Execution
 from ..errors import Invalid, MeshError, ProtocolError, WorkerLost
 from .control import StartupPause
 from .faults import Boundary, BoundaryEvent, FrameFilter, Hook, accept_frame, no_fault
-from .gate import AssignmentGate, StateClaim
+from .gate import ACK_KINDS, InstallCommand, InstallationGate, StateClaim
 from .worker import worker_main
 
 Generation = Callable[[], int]
 Clock = Callable[[], float]
+
+# Collective frames that may still be in flight when a reduction closes.
+_COLLECTIVE_KINDS = frozenset({"bucket", "seal"})
 
 
 @dataclass(slots=True)
@@ -67,9 +78,16 @@ class GroupSupervisor:
         self._buffer: deque[tuple[Member, Frame]] = deque()
         self._past_stats = WireStats()
         self._polls = 0
+        self._gate: InstallationGate | None = None
+        self._stale_acks = 0
+        self._stale_collective = 0
         self.group_epoch: int | None = None
         self.width = execution.workers
         self.prepared: StateClaim | None = None
+        # Process-replacement evidence for the most recently formed group. It is
+        # retained when installation fails so the caller can still record which
+        # processes were started or renamed for the attempt that never became ready.
+        self.formed: tuple[dict[str, Any], ...] = ()
 
     def __enter__(self) -> "GroupSupervisor":
         return self
@@ -105,23 +123,32 @@ class GroupSupervisor:
             raise ProtocolError("start requires a closed group")
         self.group_epoch = self.reserve_epoch()
         self.prepared = None
+        self._gate = None
+        self.formed = ()
         try:
+            previous: dict[Member, Member] = {}
             for rank in range(self.width):
                 member = Member(self.group_epoch, rank, (self.group_epoch - 1) * 64 + rank + 1)
                 kept = self._take_survivor()
                 if kept is None:
                     self._workers.append(self._spawn(member))
                     continue
-                kept.previous = kept.member
-                kept.member = Member(self.group_epoch, rank, kept.member.incarnation)
+                prior = kept.member
+                kept.previous = prior
+                kept.member = Member(self.group_epoch, rank, prior.incarnation)
+                previous[kept.member] = prior
                 self._workers.append(kept)
             self._stop_standby()
+            self.formed = tuple(
+                {**worker.member.to_json(), "pid": worker.process.pid,
+                 "previous": None if worker.previous is None else worker.previous.to_json()}
+                for worker in self._workers
+            )
             self.hook(BoundaryEvent(
                 Boundary.MEMBERS_STARTED, self.group_epoch, generation=snapshot.ref.generation,
                 count=self.width, terminate=self.terminate,
             ))
-            self._rebind_survivors(snapshot)
-            self._install(snapshot, command="prepare", expect="ready")
+            self._install(snapshot, InstallCommand.PREPARE, previous)
         except BaseException:
             self.close()
             raise
@@ -132,6 +159,7 @@ class GroupSupervisor:
 
     def invalidate(self) -> None:
         self.width = max(self.execution.min_workers, self.width - 1)
+        self._gate = None
         if self.execution.reuse_workers:
             self._stop_standby()
             for worker in self._workers:
@@ -152,26 +180,6 @@ class GroupSupervisor:
                 return survivor
             self._stop(survivor)
         return None
-
-    def _rebind_survivors(self, snapshot: Snapshot) -> None:
-        deadline = self.deadline()
-        checkpoint = StateClaim.of(snapshot)
-        survivors = [process for process in self._workers if process.previous is not None]
-        if not survivors:
-            return
-        gate = AssignmentGate(tuple(process.member for process in survivors), checkpoint)
-        for process in survivors:
-            original = process.previous
-            self.send(process.member.rank, Frame("rebind", {
-                "previous": original.to_json(), "next": process.member.to_json(),
-                "claim": checkpoint.to_json(),
-            }), deadline)
-        while not gate.complete:
-            sender, frame = self.receive(deadline)
-            try:
-                gate.accept_ready(sender, frame, kind="rebound")
-            except Invalid as exc:
-                raise ProtocolError(str(exc)) from exc
 
     def assert_alive(self) -> None:
         for worker in self._workers:
@@ -229,14 +237,29 @@ class GroupSupervisor:
                 raise ProtocolError(message)
             raise MeshError(message)
         for released in self.frame_filter(worker.member, frame):
-            self._buffer.append((worker.member, released))
+            self._route(worker.member, released)
+
+    def _route(self, sender: Member, frame: Frame) -> None:
+        if frame.kind in ACK_KINDS:
+            # Installation acknowledgements are consumed only by the gate driving
+            # them. Outside an installation they are stale: never a readiness
+            # signal, and never able to release the next window.
+            if self._gate is None:
+                self._stale_acks += 1
+                return
+        elif frame.kind in _COLLECTIVE_KINDS and self._gate is not None:
+            # A commit broadcast runs after this attempt's reduction has closed.
+            # Late collective frames belong to no live round.
+            self._stale_collective += 1
+            return
+        self._buffer.append((sender, frame))
 
     @staticmethod
     def _belongs_to_previous(worker: RankProcess, frame: Frame) -> bool:
         try:
-            if frame.kind in ("bucket", "seal"):
+            if frame.kind in _COLLECTIVE_KINDS:
                 identity = Address.from_json(frame.body.get("address")).member
-            elif frame.kind in ("ready", "committed", "pong", "error"):
+            elif frame.kind in ACK_KINDS or frame.kind in ("pong", "error"):
                 identity = Member.from_json(frame.body.get("member"))
             else:
                 return False
@@ -244,35 +267,61 @@ class GroupSupervisor:
         except Invalid as exc:
             raise ProtocolError(str(exc)) from exc
 
-    def _install(self, snapshot: Snapshot, *, command: str, expect: str) -> None:
+    def _install(self, snapshot: Snapshot, command: InstallCommand, previous: dict[Member, Member]) -> None:
         claim = StateClaim.of(snapshot)
-        gate = AssignmentGate(self.members, claim)
-        deadline = self.deadline()
-        state = snapshot.state.to_v1()
-        for member in self.members:
-            self.send(
-                member.rank, Frame(command, {"member": member.to_json(), "claim": claim.to_json(), "training_state": state}),
-                deadline,
-            )
-        while not gate.complete:
-            sender, frame = self.receive(deadline)
-            if command == "commit" and frame.kind in ("bucket", "seal"):
-                # This phase starts only after this attempt's reduction has closed.
-                continue
-            self.hook(BoundaryEvent(
-                Boundary.BEFORE_READY, self.group_epoch, generation=claim.generation,
-                rank=sender.rank, details={"kind": frame.kind}, terminate=self.terminate,
-            ))
-            try:
-                gate.accept_ready(sender, frame, kind=expect)
-            except Invalid as exc:
-                raise ProtocolError(str(exc)) from exc
-        self.prepared = claim
-        for worker in self._workers:
-            worker.previous = None
+        phases = {member: command.phase_for(member in previous) for member in self.members}
+        gate = InstallationGate(phases, claim, command)
+        self._gate = gate
+        try:
+            deadline = self.deadline()
+            state = snapshot.state.to_v1()
+            for member, phase in phases.items():
+                self.send(member.rank, Frame("install", {
+                    "member": member.to_json(),
+                    "previous": None if member not in previous else previous[member].to_json(),
+                    "phase": phase.value, "claim": claim.to_json(), "training_state": state,
+                }), deadline)
+            while not gate.complete:
+                sender, frame = self.receive(deadline)
+                if frame.kind not in ACK_KINDS:
+                    # Leftover collective traffic already accounted for as stale.
+                    self._stale_collective += 1
+                    continue
+                self.hook(BoundaryEvent(
+                    Boundary.BEFORE_READY, self.group_epoch, generation=claim.generation,
+                    rank=sender.rank, details={"kind": frame.kind}, terminate=self.terminate,
+                ))
+                try:
+                    gate.offer(sender, frame)
+                except Invalid as exc:
+                    raise ProtocolError(str(exc)) from exc
+            self.prepared = claim
+            for worker in self._workers:
+                worker.previous = None
+        finally:
+            self._gate = None
+            self._discard_acknowledgements()
+
+    def _discard_acknowledgements(self) -> None:
+        """Drop confirmations left over once an installation has completed.
+
+        Any acknowledgement still buffered after the gate closed belongs to no
+        live installation; keeping it would let a stale confirmation be read as
+        readiness for a later phase.
+        """
+        if not self._buffer:
+            return
+        kept: deque[tuple[Member, Frame]] = deque()
+        for sender, frame in self._buffer:
+            if frame.kind in ACK_KINDS:
+                self._stale_acks += 1
+            else:
+                kept.append((sender, frame))
+        self._buffer = kept
 
     def commit(self, snapshot: Snapshot) -> None:
-        self._install(snapshot, command="commit", expect="committed")
+        """Broadcast a just-published snapshot. Confirmations never release work."""
+        self._install(snapshot, InstallCommand.COMMIT, {})
 
     def health(self) -> tuple[dict[str, Any], ...]:
         return tuple(
@@ -305,12 +354,16 @@ class GroupSupervisor:
             total.merge(worker.wire.stats)
         return {**total.to_json(), "polls": self._polls}
 
+    def installation_stats(self) -> dict[str, int]:
+        return {"stale_acks": self._stale_acks, "stale_collective": self._stale_collective}
+
     def close(self) -> None:
         for worker in self._workers:
             self._stop(worker)
         self._stop_standby()
         self._workers.clear()
         self._buffer.clear()
+        self._gate = None
         self.prepared = None
 
     def _stop_standby(self) -> None:

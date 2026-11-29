@@ -169,3 +169,145 @@ class RecoveryTests(unittest.TestCase):
             state.write_bytes(state.read_bytes() + b" ")
             with self.assertRaisesRegex(Corrupt, "digest"):
                 Trainer(root, DEMO).resume_verified()
+
+
+class InstallationContractTests(unittest.TestCase):
+    """Cold start, rejoin and commit broadcast share one installation contract."""
+
+    def test_member_lost_before_install_finishes_returns_to_published_head(self):
+        # Rank 2 is killed while the initial group is still installing. No work
+        # has begun, so the attempt must restart from the published HEAD (genesis
+        # here), keep the process-replacement record, and converge to the same
+        # training result.
+        killed = []
+
+        def hook(event):
+            if event.boundary == Boundary.BEFORE_READY and event.group_epoch == 1 and not killed:
+                victim = 2 if event.rank != 2 else 1
+                killed.append(victim)
+                event.terminate(victim)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = Trainer(root, DEMO, settings(), hook=hook).run()
+            self.assertEqual(len(killed), 1)
+            self.assertEqual(result.reformations, 1)
+            self.assertEqual(SnapshotStore(root).head().generation, 8)
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+            kinds = [(item.kind, item.detail.get("group")) for item in EventJournal.read(root)]
+            self.assertIn(("group_formed", 1), kinds)
+            self.assertIn(("group_ready", 2), kinds)
+
+    def test_member_lost_during_rejoin_install_starts_a_fresh_group(self):
+        # A worker is lost in the collective of group 1. In group 2 one survivor's
+        # readiness is never delivered and it is then killed, so the rejoin cannot
+        # complete. The failed attempt must not count as ready, and the next group
+        # must be started from the still-published HEAD.
+        state = {"collective": False, "install": False, "dropped": False}
+
+        def hook(event):
+            if event.boundary == Boundary.SHARDS_SENT and event.group_epoch == 1 and not state["collective"]:
+                state["collective"] = True
+                event.terminate(0)
+            elif (
+                event.boundary == Boundary.BEFORE_READY and event.group_epoch == 2
+                and (event.details or {}).get("kind") == "ready" and not state["install"]
+            ):
+                state["install"] = True
+                event.terminate(1)
+
+        def filter_frame(member, frame):
+            if frame.kind == "ready" and member.group_epoch == 2 and member.rank == 1 and not state["dropped"]:
+                state["dropped"] = True
+                return ()
+            return (frame,)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = settings()
+            config = replace(base, execution=replace(base.execution, reuse_workers=True))
+            result = Trainer(root, DEMO, config, hook=hook, frame_filter=filter_frame).run()
+            self.assertEqual(result.reformations, 2)
+            self.assertEqual(SnapshotStore(root).head().generation, 8)
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+            kinds = [(item.kind, item.detail.get("group")) for item in EventJournal.read(root)]
+            self.assertIn(("group_formed", 2), kinds)
+            self.assertIn(("group_ready", 3), kinds)
+
+    def test_duplicate_commit_acknowledgement_does_not_advance_the_next_window(self):
+        # A duplicated commit confirmation must be absorbed by the installation
+        # that is collecting it, never read as readiness for a later window.
+        state = {"duplicated": False}
+
+        def filter_frame(member, frame):
+            if frame.kind == "committed" and member.rank == 2 and not state["duplicated"]:
+                state["duplicated"] = True
+                return (frame, frame)
+            return (frame,)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = Trainer(root, DEMO, settings(workers=3), frame_filter=filter_frame).run(max_windows=3)
+            self.assertTrue(state["duplicated"])
+            self.assertEqual(result.reformations, 0)
+            self.assertEqual(result.final_workers, 3)
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+
+    def test_stale_commit_confirmation_after_shrink_is_not_readiness(self):
+        # The published HEAD is confirmed by a shrinking group, a confirmation is
+        # duplicated, and the next group must still install that same HEAD before
+        # any work starts.
+        state = {"killed": False, "duplicated": False}
+
+        def hook(event):
+            if event.boundary == Boundary.SHARDS_SENT and event.group_epoch == 1 and not state["killed"]:
+                state["killed"] = True
+                event.terminate(0)
+
+        def filter_frame(member, frame):
+            if frame.kind in ("ready", "committed") and member.group_epoch >= 2 and not state["duplicated"]:
+                state["duplicated"] = True
+                return (frame, frame)
+            return (frame,)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            base = settings()
+            config = replace(base, execution=replace(base.execution, reuse_workers=True))
+            result = Trainer(root, DEMO, config, hook=hook, frame_filter=filter_frame).run(max_windows=2)
+            self.assertTrue(state["killed"])
+            self.assertEqual(SnapshotStore(root).head().generation, 2)
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+
+    def test_rejoined_worker_must_install_the_published_head_before_it_is_ready(self):
+        # A member that only received the rejoin request has not installed the
+        # snapshot and cannot satisfy readiness; the next group starts fresh.
+        from threading import Event
+
+        from gradmesh.group.control import StartupPause
+
+        with TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            config = replace(settings(), execution=replace(settings().execution, reuse_workers=True))
+            Trainer(workspace, DEMO, config).run(max_windows=1)
+            hold = StartupPause.create(group_epoch=2, rank=0)
+            restarted = Event()
+
+            def hook(event):
+                if event.boundary == Boundary.SHARDS_SENT and event.group_epoch == 2:
+                    restarted.set()
+
+            from concurrent.futures import ThreadPoolExecutor
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(
+                    Trainer(workspace, DEMO, config, hook=hook, startup_pause=hold).resume_verified,
+                    max_windows=1,
+                )
+                try:
+                    self.assertTrue(hold.observed())
+                    self.assertFalse(restarted.wait(0.05))
+                finally:
+                    hold.unblock()
+                self.assertEqual(future.result(timeout=10).commit_generation, 2)
+

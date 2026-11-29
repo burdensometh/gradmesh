@@ -179,7 +179,19 @@ class Trainer:
             work_started = False
             try:
                 if not group.members:
-                    group.start(parent)
+                    try:
+                        group.start(parent)
+                    except (WorkerLost, ProtocolError):
+                        # The group may have been formed (processes started or
+                        # renamed) but never became ready. Record those members
+                        # and the processes they replace before the attempt is
+                        # aborted and the group is torn down.
+                        if group.formed:
+                            events.append(
+                                "group_formed", sync=True, group=group.group_epoch,
+                                generation=parent.ref.generation, members=list(group.formed),
+                            )
+                        raise
                     events.append(
                         "group_ready", group=group.group_epoch, generation=parent.ref.generation,
                         members=group.health(),

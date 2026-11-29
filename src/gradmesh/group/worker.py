@@ -18,7 +18,7 @@ from ..errors import MeshError, ProtocolError
 from ..trainer.model import Kernel
 from ..trainer.state import TrainingState
 from .control import StartupPause
-from .gate import StateClaim
+from .gate import InstallPhase, StateClaim
 from .ownership import WorkerOwnership
 
 
@@ -37,7 +37,6 @@ class WorkerState:
         self.startup = startup
         self.prepared: PreparedState | None = None
         self.ownership: WorkerOwnership | None = None
-        self.handover: StateClaim | None = None
         self.pending: Round | None = None
         self.last_round: Round | None = None
 
@@ -49,37 +48,78 @@ class WorkerState:
             raise ProtocolError("command is addressed to a different worker")
 
     def install(self, frame: Frame) -> None:
-        value = fields(frame.body, ("member", "claim", "training_state"), "install state")
-        self._member(value["member"])
+        value = fields(
+            frame.body, ("member", "previous", "phase", "claim", "training_state"), "install state",
+        )
+        try:
+            phase = InstallPhase(value["phase"])
+        except ValueError as exc:
+            raise ProtocolError("install command names an unknown phase") from exc
+        destination = Member.from_json(value["member"])
+        previous = None if value["previous"] is None else Member.from_json(value["previous"])
         state = TrainingState.from_v1(value["training_state"])
         state.plan.check_dataset(self.dataset)
         claim = StateClaim.from_json(value["claim"])
         if (
             claim.run != state.run_id or claim.state != state.fingerprint
             or claim.layout != state.plan.model.layout.fingerprint
-            or self.handover is not None and claim != self.handover
         ):
             raise ProtocolError("installed state does not match its claim")
-        if self.prepared is not None:
-            previous = self.prepared.claim
-            if frame.kind != "commit" or previous.run != claim.run or previous.generation + 1 != claim.generation:
-                raise ProtocolError("worker received an unexpected state generation")
-            if self.pending is not None or self.last_round is None:
-                raise ProtocolError("a worker may commit only after reducing this window")
-            if state.step not in (self.prepared.state.step, self.prepared.state.step + 1):
-                raise ProtocolError("worker received an inconsistent next optimizer step")
-            self._ownership().install_next(self.prepared.state, state)
-        elif frame.kind != "prepare":
-            raise ProtocolError("worker must receive an initial training state")
-        if frame.kind == "prepare" and self.startup is not None:
-            self.startup.wait_at_install(self.member)
-        if self.ownership is None:
-            self.ownership = WorkerOwnership(self.dataset, self.member, state)
-        self.prepared = PreparedState(claim, state, Kernel(state.plan.model, state.parameters))
-        self.handover = None
+        target = self._admit(phase, destination, previous, claim)
+        if phase is InstallPhase.COMMIT:
+            self._advance(target, state)
+        else:
+            self.ownership = WorkerOwnership(self.dataset, target, state)
+        self.pending = None
         self.last_round = None
-        kind = "committed" if frame.kind == "commit" else "ready"
-        self._send(kind, {"member": self.member.to_json(), "claim": claim.to_json(), "pid": os.getpid()})
+        if phase is not InstallPhase.COMMIT and self.startup is not None:
+            self.startup.wait_at_install(target)
+        self.member = target
+        self.prepared = PreparedState(claim, state, Kernel(state.plan.model, state.parameters))
+        self._send(phase.acknowledgement, {
+            "member": self.member.to_json(), "claim": claim.to_json(),
+            "phase": phase.value, "pid": os.getpid(),
+        })
+
+    def _admit(
+        self, phase: InstallPhase, destination: Member, previous: Member | None, claim: StateClaim,
+    ) -> Member:
+        """Authorise the transition and return the identity to install under."""
+        prior = self.prepared
+        if phase is InstallPhase.COLD:
+            if previous is not None or prior is not None:
+                raise ProtocolError("a cold installation requires an uninitialised worker")
+            if destination != self.member:
+                raise ProtocolError("command is addressed to a different worker")
+            return destination
+        if phase is InstallPhase.REJOIN:
+            if previous != self.member:
+                raise ProtocolError("rejoin does not match this worker's identity")
+            if destination.group_epoch <= previous.group_epoch or destination.incarnation != previous.incarnation:
+                raise ProtocolError("cannot rejoin a worker outside its process incarnation")
+            if prior is None or claim.run != prior.claim.run:
+                raise ProtocolError("rejoin requires the worker's previous durable window")
+            if claim.generation not in (prior.claim.generation, prior.claim.generation + 1):
+                raise ProtocolError("rejoin checkpoint disagrees with the previous durable window")
+            if claim.generation == prior.claim.generation and claim != prior.claim:
+                raise ProtocolError("rejoin checkpoint disagrees with the previous durable window")
+            return destination
+        if previous is not None:
+            raise ProtocolError("a commit broadcast may not rename a worker")
+        if destination != self.member or prior is None:
+            raise ProtocolError("worker received an unexpected state generation")
+        if prior.claim.run != claim.run or prior.claim.generation + 1 != claim.generation:
+            raise ProtocolError("worker received an unexpected state generation")
+        return destination
+
+    def _advance(self, target: Member, state: TrainingState) -> None:
+        if self.pending is not None or self.last_round is None:
+            raise ProtocolError("a worker may commit only after reducing this window")
+        prior = self.prepared
+        assert prior is not None
+        if state.step not in (prior.state.step, prior.state.step + 1):
+            raise ProtocolError("worker received an inconsistent next optimizer step")
+        self._ownership().install_next(prior.state, state)
 
     def _authorize_round(self, address: Address) -> PreparedState:
         current = self.prepared
@@ -143,41 +183,14 @@ class WorkerState:
             raise ProtocolError("worker must install a state before validating ownership")
         return self.ownership
 
-    def rebind(self, frame: Frame) -> None:
-        value = fields(frame.body, ("previous", "next", "claim"), "group handover")
-        self._member(value["previous"])
-        destination = Member.from_json(value["next"])
-        checkpoint = StateClaim.from_json(value["claim"])
-        if (
-            destination.group_epoch <= self.member.group_epoch
-            or destination.incarnation != self.member.incarnation
-        ):
-            raise ProtocolError("cannot rebind a worker outside its process incarnation")
-        prior = self.prepared
-        if prior is not None and (
-            prior.claim.run != checkpoint.run
-            or checkpoint.generation not in (prior.claim.generation, prior.claim.generation + 1)
-            or (checkpoint.generation == prior.claim.generation and checkpoint != prior.claim)
-        ):
-            raise ProtocolError("rebind checkpoint disagrees with the worker's previous durable window")
-        self.member = destination
-        self.ownership = None
-        self.prepared = None
-        self.pending = None
-        self.last_round = None
-        self.handover = checkpoint
-        self._send("rebound", {"member": self.member.to_json(), "claim": checkpoint.to_json(), "pid": os.getpid()})
-
     def run(self) -> None:
         while True:
             frame = self.channel.receive()
             if frame.kind == "stop":
                 self._member(fields(frame.body, ("member",), "stop")["member"])
                 return
-            if frame.kind in ("prepare", "commit"):
+            if frame.kind == "install":
                 self.install(frame)
-            elif frame.kind == "rebind":
-                self.rebind(frame)
             elif frame.kind == "reduce":
                 self.reduce(frame)
             elif frame.kind == "result":

@@ -140,6 +140,7 @@ class TrainingProfile:
         self._wire: Counter[str] = Counter()
         self._failures: Counter[str] = Counter()
         self._groups: dict[int, int] = {}
+        self._formed: dict[int, int] = {}
         self._sessions = 0
 
     def _publish(self, event: Event) -> None:
@@ -190,6 +191,14 @@ class TrainingProfile:
             if not isinstance(members, list) or not 2 <= len(members) <= 64 or key in self._groups:
                 raise Invalid("group evidence must list the workers once per group")
             self._groups[key] = len(members)
+        elif event.kind == "group_formed":
+            # A group whose processes were started or renamed but which never
+            # became ready. It is process-replacement evidence, not usable work.
+            key = integer(event.detail.get("group"), "formed group generation", 1)
+            members = event.detail.get("members")
+            if not isinstance(members, list) or not 2 <= len(members) <= 64 or key in self._formed:
+                raise Invalid("formed group evidence must list the workers once per group")
+            self._formed[key] = len(members)
 
     def summary(self) -> dict[str, Any]:
         root = self.store.head()
@@ -199,6 +208,7 @@ class TrainingProfile:
         self._wire.clear()
         self._failures.clear()
         self._groups.clear()
+        self._formed.clear()
         self._sessions = 0
         try:
             for event in EventJournal.read(self.store.root):
@@ -231,6 +241,7 @@ class TrainingProfile:
             "missing_or_partial_window_measurements": root.generation - len(measured_attempts),
             "sessions_with_wire_counters": self._sessions,
             "wire": dict(self._wire), "aborts": dict(self._failures), "groups": self._groups,
+            "formed_groups": self._formed,
             "duplicate_frames": duplicates, "stale_frames": stale,
             "window": Distribution.of(windows).to_json(),
             "round_trip": Distribution.of(round_ns).to_json(),
