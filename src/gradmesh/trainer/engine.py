@@ -14,6 +14,7 @@ from ..data import Dataset, Window, WindowPlanner, open_dataset
 from ..errors import Conflict, Corrupt, Invalid, ProtocolError, WorkerLost
 from ..group.control import StartupPause
 from ..group.faults import Boundary, BoundaryEvent, FrameFilter, Hook, accept_frame, no_fault
+from ..group.resize import ResizeControl, ResizeReceipt
 from ..group.supervisor import GroupSupervisor
 from .accumulation import Proposal, execute_window
 from .state import TrainingState
@@ -80,6 +81,7 @@ class Trainer:
         clock: Callable[[], float] = monotonic,
         attempt_factory: Callable[[], str] = _new_attempt,
         startup_pause: StartupPause | None = None,
+        resize_control: ResizeControl | None = None,
     ):
         self.store = SnapshotStore(workspace)
         self.dataset_path = dataset.resolve()
@@ -90,6 +92,11 @@ class Trainer:
         self.clock = clock
         self.attempt_factory = attempt_factory
         self.startup_pause = startup_pause
+        self.resizes = resize_control if resize_control is not None else ResizeControl()
+
+    def request_resize(self, request_id: str, workers: int) -> ResizeReceipt:
+        """Request a worker-count change that takes effect at the next window boundary."""
+        return self.resizes.submit(request_id, workers)
 
     def run(self, *, max_windows: int | None = None, run_id: str | None = None) -> RunReport:
         return self._run(max_windows=max_windows, run_id=run_id, verify=False)
@@ -151,6 +158,7 @@ class Trainer:
         counters = _RunStats()
         events.append("session_started", generation=snapshot.ref.generation, step=snapshot.state.step)
         while max_windows is None or counters.windows < max_windows:
+            snapshot = self._apply_pending_resizes(snapshot, group, events)
             window = planner.plan(snapshot.state.cursor)
             if window is None:
                 break
@@ -167,6 +175,36 @@ class Trainer:
             counters.reformations, counters.replayed_records, counters.committed_unacknowledged, group.width,
             snapshot.ref.digest, state.fingerprint, perf_counter_ns() - begin, group.stats(),
         )
+
+    def _apply_pending_resizes(
+        self, snapshot: Snapshot, group: GroupSupervisor, events: EventJournal,
+    ) -> Snapshot:
+        """Drain resize requests at a committed boundary; rebuild the group for the next window."""
+        requests = self.resizes.drain()
+        if not requests:
+            return snapshot
+        # The durable HEAD is the only committed cursor the new group may start from.
+        head = self.store.open()
+        if head is None:
+            raise Corrupt("workspace head disappeared before a resize")
+        if head.ref != snapshot.ref:
+            snapshot = head
+        chosen = requests[-1]
+        prior_workers = group.width
+        had_group = bool(group.members)
+        rebuilt = had_group and chosen.workers != group.width
+        if rebuilt:
+            group.close()
+        group.width = chosen.workers
+        events.append(
+            "resize_applied", sync=True, generation=snapshot.ref.generation,
+            request_id=chosen.request_id, workers=chosen.workers, prior_workers=prior_workers,
+            drained=[
+                {"request_id": request.request_id, "workers": request.workers} for request in requests
+            ],
+            group_restarted=rebuilt,
+        )
+        return snapshot
 
     def _run_window(
         self, data: Dataset, parent: Snapshot, window: Window, group: GroupSupervisor,

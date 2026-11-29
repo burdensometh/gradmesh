@@ -1,1 +1,1 @@
-"""Worker lifecycle, boot barriers and elastic membership."""
+"""Worker lifecycle, boot barriers, elastic membership, and boundary resize."""

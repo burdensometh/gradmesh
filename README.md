@@ -22,6 +22,12 @@ Each committed window atomically publishes one `HEAD` with parameter state, velo
 
 Set `reuse_workers = true` in the execution settings to rebind healthy processes on a new group epoch. They clear the previous attempt, retain their process incarnation, and install the selected `HEAD` before accepting new assignments. The default replaces the whole group. If rebind fails, the attempted group is closed and the next retry starts fresh workers.
 
+### Resizing the worker count at a window boundary
+
+A running trainer accepts worker-count changes through `Trainer.request_resize(request_id, workers)`. The request never interrupts a window whose work is already dispatched: that window finishes with its original healthy members, and the new group is built only for the next window. The rebuilt group starts from the freshly committed `HEAD`, so it resumes at the committed cursor and each ticket of the next window is executed by exactly one current member; the contiguous rank span and worker-side ownership checks reject any duplicate or foreign ticket.
+
+Requests carry a caller-supplied identity. Re-sending the same identity with the same target width is idempotent and returns a duplicated receipt without rebuilding the group again. Reusing an identity with a different width raises `Conflict` and leaves the original target registered. The target width must be an integer between 2 and 64. Pending requests are drained once per window boundary; when several are pending, the last submission sets the width. A `resize_applied` event records the drained requests, the prior and target widths, and whether the group was restarted. The same boundary mechanism rebuilds the group from a committed snapshot, so new members confirm the identical committed state before any work is dispatched.
+
 `gradmesh verify` uses an independent dense single-process reference. Ticket coverage, cursor, counts, and optimizer step must match exactly. Every committed loss, gradient coordinate, parameter, and velocity is compared with `abs(actual-expected) <= 1e-10 + 1e-9*abs(expected)`.
 
 ## V1 formats and inspection
