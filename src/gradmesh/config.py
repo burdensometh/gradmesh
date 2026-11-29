@@ -9,7 +9,7 @@ from .codec import fields, integer, limited_read, number
 from .data import Dataset
 from .errors import Invalid
 from .trainer.model import ModelSpec
-from .trainer.state import OptimizerSpec, TrainingPlan
+from .trainer.state import EmaSpec, OptimizerSpec, TrainingPlan
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,11 +51,12 @@ class Config:
     microbatch_size: int = 3
     optimizer: OptimizerSpec = OptimizerSpec()
     execution: Execution = Execution()
+    ema: EmaSpec | None = None
 
     def plan(self, data: Dataset) -> TrainingPlan:
         return TrainingPlan(
             data.identity.fingerprint, ModelSpec(self.kind, data.identity.width, self.hidden), self.optimizer,
-            self.seed, self.epochs, self.window_size, self.microbatch_size,
+            self.seed, self.epochs, self.window_size, self.microbatch_size, self.ema,
         )
 
     @classmethod
@@ -64,7 +65,7 @@ class Config:
             raw = tomllib.loads(limited_read(path, 65_536).decode("utf-8"))
         except (UnicodeError, tomllib.TOMLDecodeError) as exc:
             raise Invalid(f"invalid TOML config: {exc}") from exc
-        config = fields(raw, (), "configuration", ("training", "optimizer", "execution"))
+        config = fields(raw, (), "configuration", ("training", "optimizer", "execution", "ema"))
         training = fields(
             config.get("training", {}), (), "training",
             ("kind", "hidden", "seed", "epochs", "window_size", "microbatch_size"),
@@ -76,4 +77,14 @@ class Config:
             number(optimizer.get("momentum", defaults.momentum), "momentum"),
         )
         execution = Execution.from_config(config.get("execution", {}))
-        return cls(**training, optimizer=policy, execution=execution)
+        ema_section = config.get("ema")
+        ema = None
+        if ema_section is not None:
+            ema_fields = fields(ema_section, (), "ema", ("enabled", "decay"))
+            enabled = ema_fields.get("enabled", True)
+            if type(enabled) is not bool:
+                raise Invalid("ema enabled must be true or false")
+            if enabled:
+                decay = number(ema_fields.get("decay", EmaSpec().decay), "EMA decay")
+                ema = EmaSpec(decay)
+        return cls(**training, optimizer=policy, execution=execution, ema=ema)

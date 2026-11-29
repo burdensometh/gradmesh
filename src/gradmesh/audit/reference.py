@@ -127,7 +127,7 @@ def reference_update(dataset: Dataset, state: TrainingState, window: Window) -> 
     if not weight:
         return Expected(
             TrainingState(state.run_id, state.plan, window.end, state.step, state.weight_seen,
-                          state.parameters, state.velocity),
+                          state.parameters, state.velocity, state.ema),
             len(rows), 0, 0.0, None, (0.0,) * model.parameter_count, coverage,
         )
     examples = [sample_gradient(model, state.parameters, sample) for sample in rows]
@@ -140,9 +140,15 @@ def reference_update(dataset: Dataset, state: TrainingState, window: Window) -> 
         velocity = state.velocity[index] * mu + slope
         v_next.append(velocity)
         theta_next.append(state.parameters[index] - eta * velocity)
+    parameters = tuple(theta_next)
+    # Independent EMA projection: the view only moves after an effective update.
+    ema = None if state.ema is None else tuple(
+        state.plan.ema.decay * average + (1.0 - state.plan.ema.decay) * value
+        for average, value in zip(state.ema, parameters, strict=True)
+    )
     return Expected(
         TrainingState(state.run_id, state.plan, window.end, state.step + 1, state.weight_seen + weight,
-                      tuple(theta_next), tuple(v_next)),
+                      parameters, tuple(v_next), ema),
         len(rows), active, weight, loss, gradient, coverage,
     )
 
@@ -242,6 +248,14 @@ class ReferenceRunner:
             "velocity": (actual.velocity, expected.state.velocity),
             "gradient": (receipt.gradient, expected.gradient),
         }
+        if actual.ema is not None or expected.state.ema is not None:
+            if actual.ema is None or expected.state.ema is None:
+                return Difference(
+                    current.ref.generation, actual.step, "ema", None, None,
+                    "present" if expected.state.ema is not None else "absent",
+                    "absent" if actual.ema is None else "present",
+                )
+            vectors["ema"] = (actual.ema, expected.state.ema)
         layout = actual.plan.model.layout
         for field, (observed, target) in vectors.items():
             for index, (left, right) in enumerate(zip(observed, target, strict=True)):

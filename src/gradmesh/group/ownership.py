@@ -88,7 +88,11 @@ class WorkerOwnership:
             )
         ):
             raise ProtocolError("worker commit has a different weight or optimizer-step progression")
-        if not expected_weight and (updated.parameters != previous.parameters or updated.velocity != previous.velocity):
+        if not expected_weight and (
+            updated.parameters != previous.parameters
+            or updated.velocity != previous.velocity
+            or updated.ema != previous.ema
+        ):
             raise ProtocolError("worker received nontrivial changes for a zero-weight window")
         self._window = self.planner.plan(updated.cursor)
         self._microbatch = 0

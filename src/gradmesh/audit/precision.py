@@ -116,7 +116,7 @@ class PrecisionReference(ReferenceRunner):
         if not total_weight:
             next_state = TrainingState(
                 state.run_id, state.plan, window.end, state.step, state.weight_seen,
-                state.parameters, state.velocity,
+                state.parameters, state.velocity, state.ema,
             )
             return Expected(next_state, seen, active, 0.0, None, (0.0,) * count, coverage)
         optimizer = state.plan.optimizer
@@ -128,10 +128,13 @@ class PrecisionReference(ReferenceRunner):
             for prior, value in zip(state.velocity, gradient, strict=True)
         )
         theta = tuple(prior - eta * update for prior, update in zip(parameters, velocity, strict=True))
+        parameters_next = tuple(map(float, theta))
+        # EMA is stored and compared as float64, matching the durable state contract.
+        ema = None if state.ema is None else state.plan.ema.advance(state.ema, parameters_next)
         weight_seen = _float_to_decimal(state.weight_seen) + total_weight
         update = TrainingState(
             state.run_id, state.plan, window.end, state.step + 1, float(weight_seen),
-            tuple(map(float, theta)), tuple(map(float, velocity)),
+            parameters_next, tuple(map(float, velocity)), ema,
         )
         return Expected(
             update, seen, active, float(total_weight), float(total_loss / total_weight),

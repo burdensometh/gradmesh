@@ -177,10 +177,18 @@ class Snapshot:
             or parent.state.weight_seen + receipt.weight != self.state.weight_seen
         ):
             raise Corrupt("snapshot and parent do not form one training step")
+        if (parent.state.ema is None) != (self.state.ema is None):
+            raise Corrupt("EMA availability must stay fixed along a committed lineage")
         if not receipt.weight and (
-            self.state.parameters != parent.state.parameters or self.state.velocity != parent.state.velocity
+            self.state.parameters != parent.state.parameters
+            or self.state.velocity != parent.state.velocity
+            or self.state.ema != parent.state.ema
         ):
             raise Corrupt("skipped snapshot changed optimizer state")
+        if receipt.weight and self.state.ema is not None:
+            expected = self.state.plan.ema.advance(parent.state.ema, self.state.parameters)
+            if expected != self.state.ema:
+                raise Corrupt("EMA view does not follow its configured decay trajectory")
 
 
 class SnapshotCodecV1:

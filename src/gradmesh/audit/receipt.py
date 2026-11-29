@@ -80,6 +80,8 @@ class ReceiptReader:
             layout = state.plan.model.layout
             payload["parameters"] = layout.named(state.parameters)
             payload["velocity"] = layout.named(state.velocity)
+            if state.ema is not None:
+                payload["ema"] = layout.named(state.ema)
         elif payload["receipt"] is not None:
             del payload["receipt"]["gradient"]
         return payload

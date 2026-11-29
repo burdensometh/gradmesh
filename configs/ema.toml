@@ -1,0 +1,22 @@
+[training]
+kind = "tanh-mlp"
+hidden = 4
+seed = 19
+epochs = 2
+window_size = 6
+microbatch_size = 3
+
+[optimizer]
+learning_rate = 0.07
+momentum = 0.6
+
+[ema]
+decay = 0.95
+
+[execution]
+workers = 3
+min_workers = 2
+max_attempts = 4
+bucket_size = 5
+timeout_ms = 6000
+heartbeat_ms = 100

@@ -120,6 +120,14 @@ class TrajectoryComparison:
             ("parameters", left.state.parameters, right.state.parameters),
             ("velocity", left.state.velocity, right.state.velocity),
         ]
+        if left.state.ema is not None and right.state.ema is not None:
+            pairs.append(("ema", left.state.ema, right.state.ema))
+        elif left.state.ema is not None or right.state.ema is not None:
+            return self._difference(
+                left, "ema",
+                "present" if right.state.ema is not None else "absent",
+                "present" if left.state.ema is not None else "absent",
+            )
         if left.receipt is not None and right.receipt is not None:
             pairs.append(("gradient", left.receipt.gradient, right.receipt.gradient))
         layout = left.state.plan.model.layout
