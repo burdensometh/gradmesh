@@ -9,10 +9,24 @@ from gradmesh.audit.reference import ReferenceRunner
 from gradmesh.checkpoint import SnapshotStore
 from gradmesh.errors import Conflict, Corrupt, InjectedInterruption
 from gradmesh.group.faults import Boundary
+from gradmesh.trainer import prefix as prefixes
 from gradmesh.trainer.engine import Trainer
 from gradmesh.data import open_dataset
 
 from support import DEMO, ROOT, settings, write_fixture
+
+
+def stop_after_microbatch(index, rank):
+    """Interrupt the coordinator once rank ``rank`` seals microbatch ``index``."""
+
+    def hook(event):
+        if (
+            event.boundary == Boundary.CONTRIBUTION and event.microbatch == index
+            and (event.details or {}).get("kind") == "seal" and event.rank == rank
+        ):
+            raise InjectedInterruption(f"after microbatch {index}")
+
+    return hook
 
 
 class RecoveryTests(unittest.TestCase):
@@ -169,3 +183,108 @@ class RecoveryTests(unittest.TestCase):
             state.write_bytes(state.read_bytes() + b" ")
             with self.assertRaisesRegex(Corrupt, "digest"):
                 Trainer(root, DEMO).resume_verified()
+
+    def test_microbatch_prefix_survives_coordinator_exit_and_resumes_open_window(self):
+        config = settings(workers=2)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(InjectedInterruption):
+                Trainer(root, DEMO, config, hook=stop_after_microbatch(1, 1)).run(run_id="prefix")
+            # The public HEAD still names the last complete window: nothing here committed.
+            self.assertEqual(SnapshotStore(root).head().generation, 0)
+            stored = prefixes.load(root)
+            self.assertIsNotNone(stored)
+            self.assertEqual(stored.completed, 1)
+            self.assertEqual(stored.parent.generation, 0)
+            self.assertEqual(stored.completed_samples, 2)
+
+            report = Trainer(root, DEMO, config).resume_verified()
+            self.assertTrue(report.finished)
+            self.assertEqual(report.resumed_microbatches, 1)
+            self.assertEqual(report.commit_generation, 8)
+            self.assertIsNone(prefixes.load(root))
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+            resumed = [
+                event.detail for event in EventJournal.read(root) if event.kind == "prefix_resumed"
+            ]
+            self.assertEqual([(item["parent"], item["completed"]) for item in resumed], [(0, 1)])
+            published = [
+                event.detail for event in EventJournal.read(root)
+                if event.kind == "head_published" and event.detail["generation"] == 1
+            ]
+            self.assertEqual(published[0]["resumed_microbatches"], 1)
+            self.assertEqual(published[0]["reduced_microbatches"], 1)
+            # One optimizer step for the whole window, exactly once.
+            self.assertEqual(SnapshotStore(root).open().state.step, 8)
+
+    def test_microbatch_prefix_resumes_under_a_different_group_size(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(InjectedInterruption):
+                Trainer(root, DEMO, settings(workers=3), hook=stop_after_microbatch(1, 2)).run()
+            self.assertEqual(prefixes.load(root).completed, 1)
+            report = Trainer(root, DEMO, settings(workers=2)).resume_verified()
+            self.assertEqual(report.resumed_microbatches, 1)
+            self.assertEqual(report.commit_generation, 8)
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+
+    def test_prefix_from_a_committed_window_is_not_adopted(self):
+        def interrupt(event):
+            if event.boundary == Boundary.HEAD_PUBLISHED and event.generation == 1:
+                raise InjectedInterruption("head published before the prefix was cleared")
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(InjectedInterruption):
+                Trainer(root, DEMO, settings(workers=2), hook=interrupt).run(run_id="stale")
+            # A prefix written for the now-committed window is still on disk.
+            self.assertEqual(SnapshotStore(root).head().generation, 1)
+            self.assertIsNotNone(prefixes.load(root))
+            report = Trainer(root, DEMO, settings(workers=2)).resume_verified()
+            self.assertEqual(report.discarded_prefixes, 1)
+            self.assertEqual(report.resumed_microbatches, 0)
+            self.assertIsNone(prefixes.load(root))
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+            discarded = [event.detail for event in EventJournal.read(root) if event.kind == "prefix_discarded"]
+            self.assertEqual(len(discarded), 1)
+            self.assertIn("pending", discarded[0]["reason"])
+
+    def test_prefix_with_a_mismatched_input_state_is_rejected(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaises(InjectedInterruption):
+                Trainer(root, DEMO, settings(workers=2), hook=stop_after_microbatch(1, 1)).run(run_id="data")
+            stored = prefixes.load(root)
+            tampered = replace(stored, input_state="0" * 64)
+            prefixes.save(root, tampered)
+            report = Trainer(root, DEMO, settings(workers=2)).resume_verified()
+            self.assertEqual(report.discarded_prefixes, 1)
+            self.assertEqual(report.resumed_microbatches, 0)
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+            discarded = [event.detail for event in EventJournal.read(root) if event.kind == "prefix_discarded"]
+            self.assertIn("input state", discarded[0]["reason"])
+
+    def test_retry_within_one_window_reduces_only_the_unfinished_microbatches(self):
+        killed = []
+
+        def hook(event):
+            if (
+                event.boundary == Boundary.CONTRIBUTION and event.microbatch == 1
+                and (event.details or {}).get("kind") == "bucket" and not killed
+            ):
+                killed.append(event.rank)
+                event.terminate(event.rank)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = Trainer(root, DEMO, settings(workers=2), hook=hook).run(run_id="retry")
+            self.assertEqual(report.reformations, 1)
+            # Microbatch 0 was committed to the prefix, so only microbatch 1 replays.
+            self.assertEqual(report.replayed_records, 2)
+            self.assertEqual(report.resumed_microbatches, 1)
+            self.assertIsNone(ReferenceRunner(open_dataset(DEMO)).compare(SnapshotStore(root)))
+            first = [
+                event.detail for event in EventJournal.read(root)
+                if event.kind == "head_published" and event.detail["generation"] == 1
+            ][0]
+            self.assertEqual(first["reduced_microbatches"], 1)

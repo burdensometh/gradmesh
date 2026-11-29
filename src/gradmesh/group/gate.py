@@ -44,6 +44,34 @@ class StateClaim:
         return cls(raw["run"], raw["generation"], raw["snapshot"], raw["state"], raw["layout"])
 
 
+@dataclass(frozen=True, slots=True)
+class PrefixClaim:
+    """The durable part of a window that a resumed coordinator already holds."""
+
+    claim: StateClaim
+    microbatches: int
+    coverage: str
+    samples: int
+
+    def __post_init__(self) -> None:
+        integer(self.microbatches, "prefix microbatches", 1, 8191)
+        expect_digest(self.coverage, "prefix completed coverage")
+        integer(self.samples, "prefix completed samples", 1, 8192)
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "claim": self.claim.to_json(), "microbatches": self.microbatches,
+            "coverage": self.coverage, "samples": self.samples,
+        }
+
+    @classmethod
+    def from_json(cls, value: Any) -> "PrefixClaim":
+        raw = fields(value, ("claim", "microbatches", "coverage", "samples"), "prefix claim")
+        return cls(
+            StateClaim.from_json(raw["claim"]), raw["microbatches"], raw["coverage"], raw["samples"],
+        )
+
+
 class AssignmentGate:
     def __init__(self, members: tuple[Member, ...], claim: StateClaim):
         self.members = set(members)

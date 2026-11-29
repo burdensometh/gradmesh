@@ -76,7 +76,7 @@ class AttemptLedger:
         raw = fields(
             event.detail,
             ("attempt", "group", "generation", "target_step", "cursor", "coverage", "attempt_number"),
-            "attempt start",
+            "attempt start", ("resumed_microbatches",),
         )
         if entry.started is not None:
             entry.reasons.append("duplicate attempt start")

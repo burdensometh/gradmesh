@@ -6,6 +6,7 @@ from math import fsum, isclose
 from ..collective.messages import CollectiveValue, WorkAssignment
 from ..collective.protocol import Member
 from ..data import Dataset, SampleTicket, Window, WindowPlanner
+from ..data.plan import coverage
 from ..errors import ProtocolError
 from ..trainer.state import TrainingState
 
@@ -36,6 +37,28 @@ class WorkerOwnership:
         if self._window is None:
             raise ProtocolError("worker received work after its final dataset window")
         return self._window
+
+    @property
+    def position(self) -> int:
+        return self._microbatch
+
+    def resume(self, microbatches: int, completed: str, samples: int) -> None:
+        """Fast-forward to a prefix the coordinator proved was fully reduced earlier.
+
+        The worker rebuilds the same window locally, so it recomputes the coverage
+        of the skipped microbatches instead of trusting the supplied ticket list.
+        """
+        window = self._get_window()
+        if self._pending or self._shape is not None or self._microbatch != 0:
+            raise ProtocolError("worker cannot adopt a prefix after it started reducing")
+        if not 0 < microbatches < len(window.microbatches):
+            raise ProtocolError("worker received a prefix outside its pending window")
+        skipped = tuple(
+            ticket for microbatch in window.microbatches[:microbatches] for ticket in microbatch
+        )
+        if len(skipped) != samples or coverage(skipped) != completed:
+            raise ProtocolError("worker prefix ticket coverage does not match the pending window")
+        self._microbatch = microbatches
 
     def accept(self, assignment: WorkAssignment) -> tuple[SampleTicket, ...]:
         window = self._get_window()

@@ -114,11 +114,14 @@ class RoundTiming:
 
 
 class _AttemptTiming:
-    def __init__(self, generation: int, attempt: str, elapsed_ns: int, expected_rounds: int):
+    def __init__(self, generation: int, attempt: str, elapsed_ns: int, expected_rounds: int, offset: int = 0):
         self.generation = generation
         self.attempt = attempt
         self.elapsed_ns = elapsed_ns
+        # ``expected_rounds`` counts the rounds this attempt actually reduced; a
+        # resumed commit skips a durable prefix and starts at microbatch ``offset``.
         self.expected_rounds = expected_rounds
+        self.offset = offset
         self.rounds: list[RoundTiming] = []
 
     def append(self, first: int, rounds: list[Any]) -> None:
@@ -126,7 +129,7 @@ class _AttemptTiming:
             raise Invalid("round timings are duplicated or out of order")
         for index, item in enumerate(rounds, start=first):
             timing = RoundTiming.read(item)
-            if timing.index != index:
+            if timing.index != self.offset + index:
                 raise Invalid("round timing does not match its sequence")
             if self.rounds and len(timing.compute_ns) != len(self.rounds[0].compute_ns):
                 raise Invalid("one attempt recorded more than one group width")
@@ -147,11 +150,13 @@ class TrainingProfile:
         gen = integer(item.get("generation"), "measurement generation", 1)
         if gen in self._timings:
             raise Invalid("commit generation has two publication measurements")
+        expected = item.get("reduced_microbatches", item.get("microbatches"))
         self._timings[gen] = _AttemptTiming(
             gen,
             name(item.get("attempt"), "measurement attempt"),
             integer(item.get("duration_ns"), "window duration"),
-            integer(item.get("microbatches"), "expected microbatches", 1, 8192),
+            integer(expected, "expected microbatches", 1, 8192),
+            integer(item.get("resumed_microbatches", 0), "resumed microbatches", 0, 8192),
         )
 
     def _append_rounds(self, event: Event) -> None:

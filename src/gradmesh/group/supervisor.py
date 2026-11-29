@@ -21,7 +21,7 @@ from ..config import Execution
 from ..errors import Invalid, MeshError, ProtocolError, WorkerLost
 from .control import StartupPause
 from .faults import Boundary, BoundaryEvent, FrameFilter, Hook, accept_frame, no_fault
-from .gate import AssignmentGate, StateClaim
+from .gate import AssignmentGate, PrefixClaim, StateClaim
 from .worker import worker_main
 
 Generation = Callable[[], int]
@@ -273,6 +273,24 @@ class GroupSupervisor:
 
     def commit(self, snapshot: Snapshot) -> None:
         self._install(snapshot, command="commit", expect="committed")
+
+    def adopt(self, snapshot: Snapshot, claim: PrefixClaim) -> None:
+        """Tell every rank to skip a prefix the coordinator already holds durably."""
+        prepared = self.prepared
+        if prepared is None or prepared.snapshot != snapshot.ref.digest:
+            raise ProtocolError("prefix adoption requires the prepared snapshot")
+        if claim.claim != prepared:
+            raise ProtocolError("prefix claim does not match the prepared state")
+        gate = AssignmentGate(self.members, prepared)
+        deadline = self.deadline()
+        for member in self.members:
+            self.send(member.rank, Frame("adopt_prefix", {"member": member.to_json(), **claim.to_json()}), deadline)
+        while not gate.complete:
+            sender, frame = self.receive(deadline)
+            try:
+                gate.accept_ready(sender, frame, kind="adopted")
+            except Invalid as exc:
+                raise ProtocolError(str(exc)) from exc
 
     def health(self) -> tuple[dict[str, Any], ...]:
         return tuple(

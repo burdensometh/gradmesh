@@ -15,7 +15,8 @@ from ..errors import Conflict, Corrupt, Invalid, ProtocolError, WorkerLost
 from ..group.control import StartupPause
 from ..group.faults import Boundary, BoundaryEvent, FrameFilter, Hook, accept_frame, no_fault
 from ..group.supervisor import GroupSupervisor
-from .accumulation import Proposal, execute_window
+from . import prefix as prefixes
+from .accumulation import AccumulationState, Proposal, execute_window
 from .state import TrainingState
 
 
@@ -32,6 +33,8 @@ class _RunStats:
     reformations: int = 0
     replayed_records: int = 0
     committed_unacknowledged: int = 0
+    resumed_microbatches: int = 0
+    discarded_prefixes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,6 +52,8 @@ class RunReport:
     reformations: int
     replayed_records: int
     committed_unacknowledged: int
+    resumed_microbatches: int
+    discarded_prefixes: int
     final_workers: int
     snapshot_sha256: str
     state_sha256: str
@@ -61,7 +66,9 @@ class RunReport:
             "cursor": {"epoch": self.cursor_epoch, "ordinal": self.cursor_ordinal}, "finished": self.finished,
             "windows": self.windows, "applied": self.applied, "skipped": self.skipped,
             "attempts": self.attempts, "reformations": self.reformations, "replayed_records": self.replayed_records,
-            "committed_unacknowledged": self.committed_unacknowledged, "final_workers": self.final_workers,
+            "committed_unacknowledged": self.committed_unacknowledged,
+            "resumed_microbatches": self.resumed_microbatches,
+            "discarded_prefixes": self.discarded_prefixes, "final_workers": self.final_workers,
             "snapshot_sha256": self.snapshot_sha256, "state_sha256": self.state_sha256,
             "elapsed_ns": self.elapsed_ns, "wire": self.wire,
         }
@@ -164,19 +171,58 @@ class Trainer:
         return RunReport(
             state.run_id, state.step, snapshot.ref.generation, state.cursor.epoch, state.cursor.ordinal,
             finished, counters.windows, counters.applied, counters.skipped, counters.attempts,
-            counters.reformations, counters.replayed_records, counters.committed_unacknowledged, group.width,
+            counters.reformations, counters.replayed_records, counters.committed_unacknowledged,
+            counters.resumed_microbatches, counters.discarded_prefixes, group.width,
             snapshot.ref.digest, state.fingerprint, perf_counter_ns() - begin, group.stats(),
         )
+
+    def _resume_prefix(
+        self, data: Dataset, parent: Snapshot, window: Window, events: EventJournal, counters: _RunStats,
+        *, announce: bool,
+    ) -> prefixes.WindowPrefix | None:
+        """Adopt a durable in-window prefix only when it still describes this pending window.
+
+        ``announce`` is true only on the first adoption, so a retry that reloads the
+        same prefix does not append a second observation.
+        """
+        try:
+            stored = prefixes.load(self.store.root)
+        except Corrupt as exc:
+            prefixes.clear(self.store.root)
+            counters.discarded_prefixes += 1
+            events.append("prefix_discarded", sync=True, reason=f"unreadable prefix: {exc}")
+            return None
+        if stored is None:
+            return None
+        reason = stored.mismatch(parent, window, data)
+        if reason is not None:
+            # A prefix written for an earlier HEAD or another data identity is
+            # unusable; drop it so it can never be adopted for this window.
+            prefixes.clear(self.store.root)
+            counters.discarded_prefixes += 1
+            events.append(
+                "prefix_discarded", sync=True, run=stored.run_id, parent=stored.parent.generation,
+                completed=stored.completed, reason=reason,
+            )
+            return None
+        if announce:
+            events.append(
+                "prefix_resumed", sync=True, parent=parent.ref.generation, completed=stored.completed,
+                samples=stored.completed_samples, coverage=stored.completed_coverage,
+            )
+        return stored
 
     def _run_window(
         self, data: Dataset, parent: Snapshot, window: Window, group: GroupSupervisor,
         events: EventJournal, counters: _RunStats,
     ) -> Snapshot:
+        stored = self._resume_prefix(data, parent, window, events, counters, announce=True)
         for attempt_number in range(1, self.execution.max_attempts + 1):
             counters.attempts += 1
             attempt = name(self.attempt_factory(), "attempt identity")
             started = perf_counter_ns()
             work_started = False
+            resume = None if stored is None else stored.accumulation
             try:
                 if not group.members:
                     group.start(parent)
@@ -188,9 +234,21 @@ class Trainer:
                     "attempt_started", attempt=attempt, group=group.group_epoch,
                     generation=parent.ref.generation, target_step=parent.state.step + 1,
                     cursor=window.start.to_json(), coverage=window.identity, attempt_number=attempt_number,
+                    resumed_microbatches=0 if stored is None else stored.completed,
                 )
+                if stored is not None:
+                    group.adopt(parent, stored.claim_of(parent))
                 work_started = True
-                proposal = execute_window(data, parent, window, group, attempt, self.hook)
+
+                def checkpoint(state: AccumulationState) -> None:
+                    nonlocal stored
+                    stored = prefixes.WindowPrefix.build(parent, window, state)
+                    prefixes.save(self.store.root, stored)
+
+                proposal = execute_window(
+                    data, parent, window, group, attempt, self.hook,
+                    resume=resume, checkpoint=checkpoint,
+                )
                 group.assert_alive()
                 current = self.store.publish(
                     proposal.state, parent=parent, receipt=proposal.receipt,
@@ -198,7 +256,9 @@ class Trainer:
                 )
                 self._record_proposal(events, proposal, current, started)
                 group.commit(current)
+                counters.resumed_microbatches += proposal.resumed_microbatches
                 self._count_commit(counters, current)
+                prefixes.clear(self.store.root)
                 return current
             except (WorkerLost, ProtocolError) as exc:
                 current = self.store.open()
@@ -213,8 +273,12 @@ class Trainer:
                 group.invalidate()
                 counters.reformations += 1
                 if current.ref == parent.ref:
+                    # A durable prefix may have been written by this attempt; reload it
+                    # so a rebind reduces only the microbatches still outstanding.
+                    stored = self._resume_prefix(data, parent, window, events, counters, announce=False)
                     if work_started:
-                        counters.replayed_records += window.sample_count
+                        done = 0 if stored is None else stored.completed_samples
+                        counters.replayed_records += window.sample_count - done
                     if attempt_number == self.execution.max_attempts:
                         raise
                     continue
@@ -223,6 +287,8 @@ class Trainer:
                     raise Corrupt("HEAD after recovery is neither parent nor this attempt") from exc
                 counters.committed_unacknowledged += 1
                 self._count_commit(counters, current)
+                counters.resumed_microbatches += proposal.resumed_microbatches
+                prefixes.clear(self.store.root)
                 events.append(
                     "commit_recovered", sync=True, attempt=attempt,
                     generation=current.ref.generation, step=current.state.step, coverage=receipt.coverage_sha256,
@@ -258,7 +324,9 @@ class Trainer:
             "head_published", sync=True, generation=current.ref.generation,
             step=current.state.step, attempt=proposal.receipt.attempt, digest=current.ref.digest,
             coverage=proposal.receipt.coverage_sha256, weight=proposal.receipt.weight,
-            duration_ns=perf_counter_ns() - started, microbatches=len(proposal.rounds),
+            duration_ns=perf_counter_ns() - started, microbatches=proposal.total_microbatches,
+            reduced_microbatches=len(proposal.rounds),
+            resumed_microbatches=proposal.resumed_microbatches,
         )
         for first in range(0, len(proposal.rounds), 16):
             events.append(

@@ -8,7 +8,7 @@ from time import perf_counter_ns
 from typing import Any
 import os
 
-from ..codec import fields
+from ..codec import expect_digest, fields, integer
 from ..collective.messages import RoundResult, WorkAssignment
 from ..collective.protocol import Address, Member, Round
 from ..collective.wire import Frame, FrameCodec
@@ -92,8 +92,9 @@ class WorkerState:
             raise ProtocolError("round does not match the worker's prepared state")
         last = self.last_round
         if last is None:
-            if key.microbatch != 0:
-                raise ProtocolError("first microbatch must have index zero")
+            allowed = self._ownership().position
+            if key.microbatch != allowed:
+                raise ProtocolError("worker received a microbatch outside its durable prefix")
         elif key.attempt != last.attempt or key.microbatch != last.microbatch + 1:
             raise ProtocolError("worker did not receive the next microbatch of its attempt")
         return current
@@ -143,6 +144,20 @@ class WorkerState:
             raise ProtocolError("worker must install a state before validating ownership")
         return self.ownership
 
+    def adopt_prefix(self, frame: Frame) -> None:
+        value = fields(frame.body, ("member", "claim", "microbatches", "coverage", "samples"), "prefix adoption")
+        self._member(value["member"])
+        claim = StateClaim.from_json(value["claim"])
+        current = self.prepared
+        if current is None or current.claim != claim or self.pending is not None:
+            raise ProtocolError("prefix adoption does not match the installed state")
+        self._ownership().resume(
+            integer(value["microbatches"], "prefix microbatches", 1, 8191),
+            expect_digest(value["coverage"], "prefix coverage"),
+            integer(value["samples"], "prefix samples", 1, 8192),
+        )
+        self._send("adopted", {"member": self.member.to_json(), "claim": claim.to_json(), "pid": os.getpid()})
+
     def rebind(self, frame: Frame) -> None:
         value = fields(frame.body, ("previous", "next", "claim"), "group handover")
         self._member(value["previous"])
@@ -178,6 +193,8 @@ class WorkerState:
                 self.install(frame)
             elif frame.kind == "rebind":
                 self.rebind(frame)
+            elif frame.kind == "adopt_prefix":
+                self.adopt_prefix(frame)
             elif frame.kind == "reduce":
                 self.reduce(frame)
             elif frame.kind == "result":
