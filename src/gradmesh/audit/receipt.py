@@ -6,8 +6,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..checkpoint import Snapshot, SnapshotStore
+from ..checkpoint.lineage import read_lineage_index
 from ..codec import integer
-from ..errors import Invalid
+from ..errors import Corrupt, Invalid
 from .journal import EventJournal
 
 
@@ -42,6 +43,52 @@ class ReceiptReader:
             integer(generation, "generation")
         if step is not None:
             integer(step, "optimizer step")
+        index = read_lineage_index(self.store)
+        if index is not None:
+            ref = index.generation_ref(generation) if generation is not None else index.step_ref(step)
+            if ref is not None and self._chain_consistent(index, ref):
+                snapshot = self.store.open(ref)
+                if snapshot is not None and self._matches(snapshot, generation, step):
+                    return snapshot
+                # The index disagreed with the committed objects: ignore it and
+                # resolve from the authoritative chain below.
+            elif self._outside_committed_range(index, generation, step):
+                # A complete, HEAD-bound index proves the target was never published.
+                raise Invalid("requested generation or applied step is not visible")
+        return self._walk(generation, step)
+
+    def _chain_consistent(self, index, ref) -> bool:
+        """Cross-check the indexed parent link against the immutable manifest.
+
+        A tampered or stale entry that would redirect a query off the real chain
+        fails this check, so the caller transparently falls back to a chain walk.
+        """
+        try:
+            manifest = self.store.manifest(ref)
+        except Corrupt:
+            return False
+        if manifest.generation != ref.generation:
+            return False
+        return index.parent_ref(ref) == manifest.parent
+
+    @staticmethod
+    def _outside_committed_range(index, generation: int | None, step: int | None) -> bool:
+        if generation is not None:
+            return generation > index.head.generation
+        # Applied steps are monotonic; nothing above the head's recorded step can
+        # be visible (step zero always exists at genesis).
+        head_step = max(entry.step for entry in index.entries)
+        return step > head_step
+
+    @staticmethod
+    def _matches(row: Snapshot, generation: int | None, step: int | None) -> bool:
+        if generation is not None:
+            return row.ref.generation == generation
+        if step == row.state.step and (row.receipt is None or row.receipt.weight):
+            return True
+        return False
+
+    def _walk(self, generation: int | None, step: int | None) -> Snapshot:
         for row in self.store.list():
             if generation == row.ref.generation:
                 return row

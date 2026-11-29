@@ -166,4 +166,12 @@ def import_checkpoint(
         destination.ensure_group_floor(index.run_id, index.group_floor)
         if existing is None:
             atomic_write(destination.head_path, encoded({"version": 1, "snapshot": index.head.to_json()}))
+        # Project the imported lineage so historical queries stay cheap without
+        # relying on a training run to create the index. The portable package
+        # itself remains index-free and fully self-describing.
+        from .lineage import rebuild_lineage_index, write_lineage_index
+
+        rebuilt = rebuild_lineage_index(destination)
+        if rebuilt is not None:
+            write_lineage_index(destination, rebuilt.head, rebuilt.entries)
     return index

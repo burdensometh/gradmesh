@@ -18,6 +18,9 @@ from ..trainer.state import TrainingState
 from .format import (
     MAX_STATE_BYTES, META, RECEIPT, STATE, Manifest, Receipt, Snapshot, SnapshotCodecV1, SnapshotRef,
 )
+from .lineage import (
+    LineageEntry, entry_from_snapshot, read_lineage_index, write_lineage_index,
+)
 
 HEAD_NAME = "HEAD"
 EPOCH_NAME = "group.v1.json"
@@ -112,6 +115,53 @@ class SnapshotStore:
         self.read_metrics.record(filename, len(data))
         return data
 
+    def _lineage_entries(self) -> tuple[LineageEntry, ...]:
+        """Load the committed index entries, rebuilding the projection if it is absent.
+
+        A corrupt or stale index is ignored in favor of a manifest/Receipt-only
+        rebuild, so the freshly written index always matches the current HEAD.
+        """
+        index = read_lineage_index(self)
+        if index is None:
+            from .lineage import rebuild_lineage_index
+
+            rebuilt = rebuild_lineage_index(self)
+            return () if rebuilt is None else rebuilt.entries
+        return index.entries
+
+    def _publish_lineage(self, parent: Snapshot | None, result: Snapshot) -> None:
+        # Project the chain strictly below the new snapshot, then append it.
+        # Reloading the current index is cheap; a missing or inconsistent index
+        # triggers a manifest/Receipt-only rebuild. Anchoring on the parent keeps
+        # resumed, recovered, or repeated publications from duplicating a
+        # committed generation, including the genesis publication.
+        if parent is None:
+            prefix: tuple[LineageEntry, ...] = ()
+        else:
+            entries = self._lineage_entries()
+            # The store's HEAD has already advanced to ``result`` by the time this
+            # runs, so a previously written index may already contain result's
+            # generation. Keep only entries older than the new generation.
+            prefix = tuple(entry for entry in entries if entry.generation < result.ref.generation)
+            parent_generation = parent.ref.generation
+            present = {entry.generation for entry in prefix}
+            if parent_generation not in present:
+                from .lineage import rebuild_lineage_index
+
+                rebuilt = rebuild_lineage_index(self)
+                rebuilt_entries = () if rebuilt is None else rebuilt.entries
+                prefix = tuple(
+                    entry for entry in rebuilt_entries if entry.generation < result.ref.generation
+                )
+                if parent.ref.generation not in {entry.generation for entry in prefix}:
+                    raise Corrupt("lineage index cannot locate the committed parent")
+            expected = set(range(result.ref.generation))
+            if {entry.generation for entry in prefix} != expected:
+                raise Corrupt("lineage index is missing committed predecessors")
+        parent_digest = None if parent is None else parent.ref.digest
+        extended = (*prefix, entry_from_snapshot(parent_digest, result))
+        write_lineage_index(self, result.ref, extended)
+
     def open(self, ref: SnapshotRef | None = None) -> Snapshot | None:
         selected = self.head() if ref is None else ref
         if selected is None:
@@ -180,6 +230,13 @@ class SnapshotStore:
                 staged.rename(destination)
                 fsync_directory(self.objects)
             atomic_write(self.head_path, encoded({"version": 1, "snapshot": result.ref.to_json()}))
+            # The index is a pure projection of the now-visible HEAD: it never
+            # names a snapshot before publication, and a failure here leaves the
+            # authoritative chain intact (readers transparently walk the chain).
+            try:
+                self._publish_lineage(parent, result)
+            except (OSError, Invalid, Corrupt):
+                pass
             hook(CommitPhase.PUBLISHED, result)
             return result
         finally:
